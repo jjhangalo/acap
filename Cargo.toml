@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/acap-core"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Hangalo Tecnologias"]
