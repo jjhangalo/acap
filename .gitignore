@@ -1,0 +1,14 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Local demo runs and temporary test outputs
+demo/
+test-out/
+
+# Local private key material (never commit secrets)
+*.sec
+*.key
+
+# OS metadata
+.DS_Store
