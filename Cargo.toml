@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/acap-core"]
+members = ["crates/acap-core", "crates/acap-cli"]
 resolver = "2"
 
 [workspace.package]
