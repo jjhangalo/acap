@@ -620,12 +620,19 @@ pub fn verify_digital(req: &VerifyRequest<'_>) -> Result<VerificationResult> {
                                             let ts_matches = att
                                                 .signed_at()
                                                 .is_some_and(|st| st == proj.issued_at);
+                                            let print_kid_ok = vp.kid.as_deref().is_none_or(|k| {
+                                                k == mandate.author_public_key_kid
+                                            });
                                             print_binding_ok = proj.envelope_sha256
                                                 == envelope_sha256
                                                 && proj.mandate_id == mandate.mandate_id
                                                 && proj.org_id == org.org_id
+                                                && proj.org_name == org.org_name
+                                                && proj.author_id == mandate.author_id
+                                                && proj.author_role == mandate.role
                                                 && proj.author_public_key_kid
                                                     == mandate.author_public_key_kid
+                                                && print_kid_ok
                                                 && ts_matches;
                                             verified_print = Some(proj);
                                         }
@@ -1063,13 +1070,24 @@ pub fn verify_printed_image(req: &VerifyRequest<'_>) -> Result<VerificationResul
                 let computed = sha256(&record.attestation_cose);
                 computed_store_hash = Some(hex::encode(computed));
                 let mnd_res = verify_mandate(&record.mandate_cose, &trust_bundle);
-                let att_res = verify_cose_sign1(&record.attestation_cose, &author_pub)
-                    .and_then(|v| from_cbor::<FileAttestationPayload>(&v.payload));
+                let att_res = verify_cose_sign1(&record.attestation_cose, &author_pub).and_then(
+                    |v| {
+                        let att = from_cbor::<FileAttestationPayload>(&v.payload)?;
+                        Ok((v.kid, att))
+                    },
+                );
 
                 match (mnd_res, att_res) {
-                    (Ok((mnd, _)), Ok(att))
+                    (Ok((mnd, _)), Ok((att_kid, att)))
                         if computed == projection.envelope_sha256
+                            && record.org_id == projection.org_id
                             && mnd.mandate_id == projection.mandate_id
+                            && mnd.org_id == projection.org_id
+                            && mnd.author_id == projection.author_id
+                            && mnd.author_public_key_kid == projection.author_public_key_kid
+                            && mnd.role == projection.author_role
+                            && att_kid.as_deref() == Some(projection.author_public_key_kid.as_str())
+                            && att.version == PROTOCOL_VERSION
                             && att.mandate_id == projection.mandate_id
                             && att.signed_at() == Some(projection.issued_at) =>
                     {
@@ -1140,7 +1158,7 @@ pub fn verify_printed_image(req: &VerifyRequest<'_>) -> Result<VerificationResul
 
     // 7. If mandate not resolved via generation_store, consult local MandateRepository (v1.3 §3.1)
     let mut corporate_authority_passed = true;
-    if resolved_mandate.is_none() {
+    if resolved_mandate.is_none() && !store_tampered {
         if let Some(mnd_cose) = req
             .mandate_repo
             .and_then(|repo| repo.get_cose(&projection.mandate_id))
@@ -2250,5 +2268,119 @@ mod tests {
         assert!(matches!(err, AcapError::InvalidMandate(_)));
 
         let _ = fs::remove_dir_all(&mnd_dir);
+    }
+
+    #[test]
+    fn swapped_store_mandate_and_mismatched_digital_print_projection_are_rejected() {
+        let fx = TestFixture::new();
+        let store_dir = temp_dir("swap_mandate");
+        let store = GenerationStore::open(&store_dir).unwrap();
+        let sign_ts = fx.t0 + Duration::days(1);
+        let sign_out = fx.sign_default(sign_ts, Some(&store));
+        let qr_art = export_print_code(&sign_out.signed_document, PrintChannel::Qr).unwrap();
+
+        // 1. Swap record.mandate_cose in GenerationStore with another valid org-signed mandate
+        //    sharing the same mandate_id (e.g., altered author_role and extended expiry) while
+        //    keeping record.attestation_cose untouched so SHA-256(attestation_cose) still matches.
+        let mut swapped_mnd = fx.mandate_payload.clone();
+        swapped_mnd.role = "CEO Forjado".into();
+        swapped_mnd.expires_at = fx.t0 + Duration::days(365);
+        let swapped_mnd_cose = sign_mandate(&swapped_mnd, fx.org_kp.secret_bytes()).unwrap();
+
+        let mut rec = store.get(&sign_out.envelope_sha256).unwrap().unwrap();
+        rec.mandate_cose = swapped_mnd_cose;
+        let rec_cbor = to_deterministic_cbor(&rec).unwrap();
+        fs::write(store.record_path(&sign_out.envelope_sha256), rec_cbor).unwrap();
+
+        let v_clock = FixedClock::new(sign_ts + Duration::hours(1));
+        let res_swapped = verify(&VerifyRequest {
+            input_bytes: &qr_art.png_bytes,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: Some(&store),
+            mandate_repo: None,
+            clock: &v_clock,
+        })
+        .unwrap();
+        assert!(!res_swapped.is_valid);
+        assert_eq!(res_swapped.status, VerificationStatus::Invalid);
+        assert!(!res_swapped.checks.integrity.passed);
+        assert!(res_swapped
+            .advisories
+            .iter()
+            .any(|a| a.code == "STORE_RECORD_TAMPERED"));
+
+        // 2. Digital PDF with sibling print_cose carrying mismatched author_role / org_name
+        //    MUST fail verify_digital() author_signature check with PRINT_PROJECTION_MISMATCH.
+        let (bad_print_pdf, _) = pdf::embed_jumbf_incremental(&fx.sample_pdf, |regions, hash| {
+            let mut ctx = BTreeMap::new();
+            ctx.insert(
+                "environmental_snapshot".into(),
+                serde_json::json!({
+                    "signed_at": sign_ts.to_rfc3339_opts(SecondsFormat::Secs, true)
+                }),
+            );
+            let att = FileAttestationPayload {
+                version: PROTOCOL_VERSION.to_string(),
+                mandate_id: fx.mandate_payload.mandate_id.clone(),
+                document: DocumentInfo {
+                    declared_format: pdf::PDF_MIME.to_string(),
+                    hash_algorithm: "SHA-256".to_string(),
+                    coverage_index: regions.to_vec(),
+                    content_hash: hash,
+                },
+                context_claims: ctx,
+                predecessor_manifest_hash: None,
+            };
+            let att_cbor = to_deterministic_cbor(&att)?;
+            let att_cose = sign_cose_sign1(&att_cbor, fx.author_kp.secret_bytes(), &fx.author_kid)?;
+            let env_sha = sha256(&att_cose);
+
+            let mismatched_proj = PrintProjectionPayload {
+                org_id: fx.org_id.clone(),
+                org_name: "Empresa Emissora Lda".into(),
+                author_id: fx.mandate_payload.author_id.clone(),
+                author_role: "Cargo Divergente".into(), // mismatch vs mandate.role!
+                mandate_id: fx.mandate_payload.mandate_id.clone(),
+                author_public_key_kid: fx.author_kid.clone(),
+                issued_at: sign_ts,
+                envelope_sha256: env_sha,
+                index_timestamp: sign_ts,
+                critical_fields: BTreeMap::new(),
+            };
+            let print_cbor = encode_print_projection_cbor(&mismatched_proj)?;
+            let print_cose =
+                sign_cose_sign1(&print_cbor, fx.author_kp.secret_bytes(), &fx.author_kid)?;
+
+            jumbf::pack_jumbf(&RawEnvelopeBundle {
+                mandate_cose: fx.mandate_cose.clone(),
+                attestation_cose: att_cose,
+                print_cose,
+            })
+        })
+        .unwrap();
+
+        let res_bad_print = verify_digital(&VerifyRequest {
+            input_bytes: &bad_print_pdf,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: None,
+            mandate_repo: None,
+            clock: &v_clock,
+        })
+        .unwrap();
+        assert!(!res_bad_print.is_valid);
+        assert_eq!(res_bad_print.status, VerificationStatus::Invalid);
+        assert!(!res_bad_print.checks.author_signature.passed);
+        assert!(res_bad_print
+            .advisories
+            .iter()
+            .any(|a| a.code == "PRINT_PROJECTION_MISMATCH"));
+
+        let _ = fs::remove_dir_all(&store_dir);
     }
 }

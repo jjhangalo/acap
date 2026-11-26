@@ -454,6 +454,7 @@ pub fn decode_print_projection_cbor(bytes: &[u8]) -> Result<PrintProjectionPaylo
     let mut envelope_sha256: Option<[u8; 32]> = None;
     let mut index_timestamp: Option<DateTime<Utc>> = None;
     let mut critical_fields: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut seen_keys: std::collections::HashSet<i128> = std::collections::HashSet::new();
 
     for (k, v) in entries {
         let key_num: i128 = match k {
@@ -464,6 +465,11 @@ pub fn decode_print_projection_cbor(bytes: &[u8]) -> Result<PrintProjectionPaylo
                 ))
             }
         };
+        if !seen_keys.insert(key_num) {
+            return Err(AcapError::Cbor(format!(
+                "duplicate integer key {key_num} in PrintProjection CBOR map"
+            )));
+        }
         match key_num {
             1 => org_id = Some(expect_cbor_text(v, "org_id")?),
             2 => org_name = Some(expect_cbor_text(v, "org_name")?),
@@ -498,7 +504,14 @@ pub fn decode_print_projection_cbor(bytes: &[u8]) -> Result<PrintProjectionPaylo
                 };
                 for (ck, cv) in cf_entries {
                     let key_str = expect_cbor_text(ck, "critical_fields key")?;
-                    critical_fields.insert(key_str, cbor_value_to_json(&cv)?);
+                    if critical_fields
+                        .insert(key_str.clone(), cbor_value_to_json(&cv)?)
+                        .is_some()
+                    {
+                        return Err(AcapError::Cbor(format!(
+                            "duplicate key '{key_str}' in PrintProjection critical_fields CBOR map"
+                        )));
+                    }
                 }
             }
             _ => {
@@ -660,9 +673,9 @@ fn parse_cose_sign1_strict_alg(cose_bytes: &[u8]) -> Result<CoseSign1> {
         }
     }
 
-    if sign1.unprotected.alg.is_some() {
+    if !sign1.unprotected.is_empty() {
         return Err(AcapError::Crypto(
-            "unexpected alg parameter in COSE unprotected header".into(),
+            "COSE unprotected header must be empty (unsigned header parameters rejected)".into(),
         ));
     }
 
@@ -919,6 +932,69 @@ mod tests {
             .build();
         let smuggled_bytes = smuggled.to_tagged_vec().unwrap();
         assert!(verify_cose_sign1(&smuggled_bytes, &kp.public_bytes()).is_err());
+
+        // 4. Arbitrary unsigned parameter (e.g. kid or custom label) smuggled in unprotected header
+        let unprotected_smuggle = HeaderBuilder::new()
+            .key_id(b"unsigned-kid".to_vec())
+            .build();
+        let smuggled_unprot = CoseSign1Builder::new()
+            .protected(HeaderBuilder::new().algorithm(iana::Algorithm::EdDSA).build())
+            .unprotected(unprotected_smuggle)
+            .payload(b"test-payload".to_vec())
+            .create_signature(&[], |data| {
+                let sk = SigningKey::from_bytes(kp.secret_bytes());
+                sk.sign(data).to_bytes().to_vec()
+            })
+            .build();
+        let smuggled_unprot_bytes = smuggled_unprot.to_tagged_vec().unwrap();
+        assert!(verify_cose_sign1(&smuggled_unprot_bytes, &kp.public_bytes()).is_err());
+        assert!(peek_cose_sign1(&smuggled_unprot_bytes).is_err());
+    }
+
+    #[test]
+    fn decode_print_projection_rejects_duplicate_integer_and_critical_field_keys() {
+        let ts = Utc.with_ymd_and_hms(2026, 10, 14, 15, 0, 0).unwrap();
+        let hash = sha256(b"att");
+        // Manually build raw CBOR map containing duplicate integer key 1 (org_id)
+        let dup_int_map = CborValue::Map(vec![
+            (CborValue::Integer(Integer::from(1u8)), CborValue::Text("org_a".into())),
+            (CborValue::Integer(Integer::from(1u8)), CborValue::Text("org_b".into())),
+            (CborValue::Integer(Integer::from(2u8)), CborValue::Text("Org".into())),
+            (CborValue::Integer(Integer::from(3u8)), CborValue::Text("usr".into())),
+            (CborValue::Integer(Integer::from(4u8)), CborValue::Text("role".into())),
+            (CborValue::Integer(Integer::from(5u8)), CborValue::Text("mnd".into())),
+            (CborValue::Integer(Integer::from(6u8)), CborValue::Text("kid".into())),
+            (CborValue::Integer(Integer::from(7u8)), CborValue::Integer(Integer::from(ts.timestamp()))),
+            (CborValue::Integer(Integer::from(8u8)), CborValue::Bytes(hash.to_vec())),
+            (CborValue::Integer(Integer::from(9u8)), CborValue::Integer(Integer::from(ts.timestamp()))),
+            (CborValue::Integer(Integer::from(10u8)), CborValue::Map(vec![])),
+        ]);
+        let mut raw_dup = Vec::new();
+        ciborium::ser::into_writer(&dup_int_map, &mut raw_dup).unwrap();
+        assert!(decode_print_projection_cbor(&raw_dup).is_err());
+
+        // Duplicate string key inside critical_fields (key 10)
+        let dup_cf_map = CborValue::Map(vec![
+            (CborValue::Integer(Integer::from(1u8)), CborValue::Text("org_a".into())),
+            (CborValue::Integer(Integer::from(2u8)), CborValue::Text("Org".into())),
+            (CborValue::Integer(Integer::from(3u8)), CborValue::Text("usr".into())),
+            (CborValue::Integer(Integer::from(4u8)), CborValue::Text("role".into())),
+            (CborValue::Integer(Integer::from(5u8)), CborValue::Text("mnd".into())),
+            (CborValue::Integer(Integer::from(6u8)), CborValue::Text("kid".into())),
+            (CborValue::Integer(Integer::from(7u8)), CborValue::Integer(Integer::from(ts.timestamp()))),
+            (CborValue::Integer(Integer::from(8u8)), CborValue::Bytes(hash.to_vec())),
+            (CborValue::Integer(Integer::from(9u8)), CborValue::Integer(Integer::from(ts.timestamp()))),
+            (
+                CborValue::Integer(Integer::from(10u8)),
+                CborValue::Map(vec![
+                    (CborValue::Text("valor".into()), CborValue::Text("100".into())),
+                    (CborValue::Text("valor".into()), CborValue::Text("999999".into())),
+                ]),
+            ),
+        ]);
+        let mut raw_dup_cf = Vec::new();
+        ciborium::ser::into_writer(&dup_cf_map, &mut raw_dup_cf).unwrap();
+        assert!(decode_print_projection_cbor(&raw_dup_cf).is_err());
     }
 
     #[test]

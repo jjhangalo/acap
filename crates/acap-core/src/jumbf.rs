@@ -151,16 +151,22 @@ fn validate_jumd(payload: &[u8]) -> Result<()> {
         ));
     }
     let toggles = payload[16];
-    if (toggles & 0x02) == 0 {
-        return Err(AcapError::Jumbf(
-            "jumd toggles missing label-present flag (0x02)".into(),
-        ));
+    if toggles != JUMD_TOGGLES_REQUESTABLE_AND_LABEL {
+        return Err(AcapError::Jumbf(format!(
+            "unexpected jumd toggles 0x{toggles:02x}, expected 0x{JUMD_TOGGLES_REQUESTABLE_AND_LABEL:02x}"
+        )));
     }
     let label_slice = &payload[17..];
     let nul_pos = label_slice
         .iter()
         .position(|&b| b == 0)
         .ok_or_else(|| AcapError::Jumbf("jumd label missing NUL terminator".into()))?;
+    if nul_pos + 1 != label_slice.len() {
+        return Err(AcapError::Jumbf(format!(
+            "unexpected {} trailing byte(s) after jumd label NUL terminator",
+            label_slice.len() - (nul_pos + 1)
+        )));
+    }
     let label = std::str::from_utf8(&label_slice[..nul_pos])
         .map_err(|_| AcapError::Jumbf("jumd label is not valid UTF-8".into()))?;
     if label != ACAP_JUMBF_LABEL {
@@ -285,5 +291,34 @@ mod tests {
 
         // Truncated buffer
         assert!(unpack_jumbf(&packed[..packed.len() - 3]).is_err());
+
+        // Unexpected toggles byte inside jumd (e.g. extra bit set: 0x07)
+        let mut bad_toggles = packed.clone();
+        bad_toggles[32] = 0x07;
+        assert!(unpack_jumbf(&bad_toggles).is_err());
+
+        // Smuggled trailing bytes after jumd label NUL terminator
+        let mut smuggled_jumd = Vec::new();
+        smuggled_jumd.extend_from_slice(&ACAP_JUMBF_UUID);
+        smuggled_jumd.push(JUMD_TOGGLES_REQUESTABLE_AND_LABEL);
+        smuggled_jumd.extend_from_slice(ACAP_JUMBF_LABEL.as_bytes());
+        smuggled_jumd.push(0x00);
+        smuggled_jumd.extend_from_slice(b"SMUGGLED");
+        let bad_jumd_box = encode_box(BOX_TYPE_JUMD, &smuggled_jumd).unwrap();
+        let cbor_arr = CborValue::Array(vec![
+            CborValue::Bytes(vec![1]),
+            CborValue::Bytes(vec![2]),
+            CborValue::Bytes(vec![3]),
+        ]);
+        let cbor_box = encode_box(
+            BOX_TYPE_CBOR,
+            &encode_deterministic_cbor_value(&cbor_arr).unwrap(),
+        )
+        .unwrap();
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&bad_jumd_box);
+        inner.extend_from_slice(&cbor_box);
+        let smuggled_superbox = encode_box(BOX_TYPE_JUMB, &inner).unwrap();
+        assert!(unpack_jumbf(&smuggled_superbox).is_err());
     }
 }
