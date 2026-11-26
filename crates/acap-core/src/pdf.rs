@@ -589,11 +589,26 @@ pub fn stamp_pdf_for_print(
     let new_contents = match existing_contents {
         Some(Object::Reference(orig_id)) => {
             let open_id = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
-            Object::Array(vec![
-                Object::Reference(open_id),
-                Object::Reference(orig_id),
-                Object::Reference(stamp_stream_id),
-            ])
+            // Per ISO 32000-1 §7.7.3.3, /Contents may be an indirect reference to an Array
+            // of stream references; splice its elements rather than nesting a reference-to-array.
+            let indirect_array = doc
+                .get_object(orig_id)
+                .ok()
+                .and_then(|obj| obj.as_array().ok())
+                .cloned();
+            if let Some(mut arr) = indirect_array {
+                let mut wrapped = Vec::with_capacity(arr.len() + 2);
+                wrapped.push(Object::Reference(open_id));
+                wrapped.append(&mut arr);
+                wrapped.push(Object::Reference(stamp_stream_id));
+                Object::Array(wrapped)
+            } else {
+                Object::Array(vec![
+                    Object::Reference(open_id),
+                    Object::Reference(orig_id),
+                    Object::Reference(stamp_stream_id),
+                ])
+            }
         }
         Some(Object::Array(mut arr)) => {
             let open_id = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
@@ -733,8 +748,9 @@ fn find_acap_envelope_object_id(doc: &Document) -> Result<ObjectId> {
         }
     }
 
-    // Fallback: locate the highest-numbered indirect stream tagged with /ACAPEnvelope true.
-    let mut best: Option<ObjectId> = None;
+    // Fallback: only accept a unique indirect stream tagged with /ACAPEnvelope true when no
+    // authoritative trailer or Catalog reference exists; reject ambiguous multiple streams.
+    let mut matches: Vec<ObjectId> = Vec::new();
     for (&obj_id, obj) in &doc.objects {
         if let Ok(stream) = obj.as_stream() {
             let is_tagged = stream
@@ -743,15 +759,20 @@ fn find_acap_envelope_object_id(doc: &Document) -> Result<ObjectId> {
                 .and_then(Object::as_bool)
                 .unwrap_or(false);
             if is_tagged {
-                best = match best {
-                    Some(prev) if prev.0 >= obj_id.0 => Some(prev),
-                    _ => Some(obj_id),
-                };
+                matches.push(obj_id);
             }
         }
     }
 
-    best.ok_or_else(|| AcapError::Pdf("No /ACAPEnvelope stream object found in PDF".into()))
+    match matches.len() {
+        0 => Err(AcapError::Pdf(
+            "No /ACAPEnvelope stream object found in PDF".into(),
+        )),
+        1 => Ok(matches[0]),
+        n => Err(AcapError::Pdf(format!(
+            "Ambiguous PDF: found {n} /ACAPEnvelope streams without an authoritative trailer or Catalog reference"
+        ))),
+    }
 }
 
 fn resolve_stream_length(doc: &Document, dict: &Dictionary) -> Result<i64> {

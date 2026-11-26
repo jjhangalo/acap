@@ -595,3 +595,229 @@ fn test_qr_decompression_bomb_and_invalid_inputs_rejected() {
     let bad_zlib = format!("{QR_PREFIX}{}", base45::encode(b"not valid zlib bytes"));
     assert!(matches!(decode_qr_string(&bad_zlib), Err(AcapError::Qr(_))));
 }
+
+#[test]
+fn test_spoofed_acap_envelope_text_ambiguous_streams_and_resign() {
+    // (a) Spoofed /ACAPEnvelope markers in page text/content streams & PDF comments must be ignored.
+    let spoofed_pdf = create_sample_pdf(
+        "Spoof Test /ACAPEnvelope true",
+        &[
+            "/ACAPEnvelope true << /Length 10 >> stream FAKE_JUMBF endstream",
+            "% /ACAPEnvelope 99 0 R",
+        ],
+    )
+    .unwrap();
+
+    // Inject a PDF comment line containing spoofed /ACAPEnvelope markers right after %PDF-1.7\n
+    // using an uncompressed sample document so raw spoofed text exists directly in the file bytes.
+    let mut raw_spoof_doc = Document::with_version("1.7");
+    let pages_id = raw_spoof_doc.new_object_id();
+    let font_id = raw_spoof_doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let res_id = raw_spoof_doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+    let c_id = raw_spoof_doc.add_object(Stream::new(
+        dictionary! {},
+        b"% /ACAPEnvelope true\nBT /F1 12 Tf 50 750 Td (/ACAPEnvelope true stream FAKE endstream) Tj ET\n".to_vec(),
+    ));
+    let p_id = raw_spoof_doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        "Resources" => res_id,
+        "Contents" => c_id,
+    });
+    raw_spoof_doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![p_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let cat_id = raw_spoof_doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    raw_spoof_doc.trailer.set("Root", cat_id);
+    let mut raw_spoof_bytes = Vec::new();
+    raw_spoof_doc.save_to(&mut raw_spoof_bytes).unwrap();
+    assert!(
+        raw_spoof_bytes
+            .windows(b"/ACAPEnvelope".len())
+            .any(|w| w == b"/ACAPEnvelope"),
+        "raw test PDF must contain literal spoofed /ACAPEnvelope text"
+    );
+
+    // Before signing, neither spoofed PDF contains a real /ACAPEnvelope stream.
+    assert!(matches!(extract_jumbf(&spoofed_pdf), Err(AcapError::Pdf(_))));
+    assert!(matches!(
+        extract_jumbf(&raw_spoof_bytes),
+        Err(AcapError::Pdf(_))
+    ));
+
+    // After signing, extract_jumbf resolves the authentic JUMBF stream and passes exhaustive coverage.
+    let regions_1 = std::cell::RefCell::new(Vec::new());
+    let hash_1 = std::cell::RefCell::new([0u8; 32]);
+    let (signed_once, jumbf_1) = embed_jumbf_incremental(&raw_spoof_bytes, |regions, hash| {
+        *regions_1.borrow_mut() = regions.to_vec();
+        *hash_1.borrow_mut() = hash;
+        mock_jumbf_builder(regions, hash)
+    })
+    .unwrap();
+
+    let extracted_1 = extract_jumbf(&signed_once).unwrap();
+    assert_eq!(extracted_1.jumbf_bytes, jumbf_1);
+    let (ok_1, digest_1) = verify_exhaustive_coverage(
+        &signed_once,
+        &regions_1.into_inner(),
+        extracted_1.jumbf_offset,
+        extracted_1.jumbf_length,
+    );
+    assert!(ok_1);
+    assert_eq!(digest_1, hash_1.into_inner());
+
+    // (b) Incremental re-signing with an authoritative trailer /ACAPEnvelope ref resolves the newest envelope.
+    let regions_2 = std::cell::RefCell::new(Vec::new());
+    let hash_2 = std::cell::RefCell::new([0u8; 32]);
+    let (signed_twice, jumbf_2) = embed_jumbf_incremental(&signed_once, |regions, hash| {
+        *regions_2.borrow_mut() = regions.to_vec();
+        *hash_2.borrow_mut() = hash;
+        let mut out = mock_jumbf_builder(regions, hash)?;
+        out.extend_from_slice(b"RESIGN_REV2");
+        Ok(out)
+    })
+    .unwrap();
+
+    assert_ne!(jumbf_1, jumbf_2);
+    let extracted_2 = extract_jumbf(&signed_twice).unwrap();
+    assert_eq!(extracted_2.jumbf_bytes, jumbf_2);
+    let (ok_2, digest_2) = verify_exhaustive_coverage(
+        &signed_twice,
+        &regions_2.into_inner(),
+        extracted_2.jumbf_offset,
+        extracted_2.jumbf_length,
+    );
+    assert!(ok_2);
+    assert_eq!(digest_2, hash_2.into_inner());
+
+    // (c) Multiple /ACAPEnvelope true streams WITHOUT an authoritative trailer or Catalog ref must be rejected.
+    let mut ambiguous_doc = Document::load_mem(&raw_spoof_bytes).unwrap();
+    ambiguous_doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "EmbeddedFile",
+            "Subtype" => "application/jumbf",
+            "ACAPEnvelope" => true,
+        },
+        b"jumb_envelope_one".to_vec(),
+    ));
+    ambiguous_doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "EmbeddedFile",
+            "Subtype" => "application/jumbf",
+            "ACAPEnvelope" => true,
+        },
+        b"jumb_envelope_two".to_vec(),
+    ));
+    let mut ambiguous_bytes = Vec::new();
+    ambiguous_doc.save_to(&mut ambiguous_bytes).unwrap();
+
+    let err = extract_jumbf(&ambiguous_bytes).unwrap_err();
+    assert!(
+        matches!(err, AcapError::Pdf(ref msg) if msg.contains("Ambiguous")),
+        "expected Ambiguous PDF error, got: {err:?}"
+    );
+}
+
+#[test]
+fn test_stamp_pdf_for_print_indirect_contents_array() {
+    // Legal per ISO 32000-1 §7.7.3.3: Page 1 /Contents is an indirect reference to an Array of streams.
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let res_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+    let stream_a = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 12 Tf 72 740 Td (Part A) Tj ET\n".to_vec(),
+    ));
+    let stream_b = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 12 Tf 72 720 Td (Part B) Tj ET\n".to_vec(),
+    ));
+    let indirect_contents_arr = doc.add_object(Object::Array(vec![
+        Object::Reference(stream_a),
+        Object::Reference(stream_b),
+    ]));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        "Resources" => res_id,
+        "Contents" => Object::Reference(indirect_contents_arr),
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let cat_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", cat_id);
+
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes).unwrap();
+
+    let env_hash: [u8; 32] = Sha256::digest(b"indirect-contents-array-test").into();
+    let qr = encode_print_qr(b"mock-print-cose-for-indirect-array", &env_hash).unwrap();
+    let caption = PrintStampCaption {
+        short_code: qr.short_code.clone(),
+        org_name: "Hangalo Tecnologias".to_string(),
+        author_role: "Auditor".to_string(),
+        issued_at_iso: "2026-11-26T13:00:00Z".to_string(),
+    };
+
+    let stamped = stamp_pdf_for_print(&pdf_bytes, &qr.png_bytes, &caption)
+        .expect("stamping PDF with indirect /Contents array must succeed");
+
+    let parsed = Document::load_mem(&stamped).expect("stamped PDF must load cleanly");
+    let p1 = *parsed.get_pages().values().next().unwrap();
+    let p1_dict = parsed.get_dictionary(p1).unwrap();
+    let contents_arr = p1_dict
+        .get(b"Contents")
+        .unwrap()
+        .as_array()
+        .expect("/Contents must be a flat Array of stream references");
+    assert_eq!(
+        contents_arr.len(),
+        4,
+        "expected [open_q, stream_a, stream_b, stamp_stream]"
+    );
+    for elem in contents_arr {
+        let ref_id = elem.as_reference().expect("each entry must be an indirect ref");
+        assert!(
+            parsed.get_object(ref_id).unwrap().as_stream().is_ok(),
+            "every entry in /Contents array must resolve directly to a Stream, not a nested Array"
+        );
+    }
+
+    let rendered = String::from_utf8_lossy(&parsed.get_page_content(p1).unwrap()).into_owned();
+    assert!(rendered.contains("Part A"));
+    assert!(rendered.contains("Part B"));
+    assert!(rendered.contains("/ACAPQr Do"));
+    assert!(rendered.contains(&caption.short_code));
+}
