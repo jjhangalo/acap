@@ -21,8 +21,7 @@ use crate::commands::workstation::{
 #[command(
     name = "acap",
     version,
-    about = "AuthorityEnvelope (ACAP) — Offline Cryptographic Document Signing & Verification CLI",
-    propagate_version = true
+    about = "AuthorityEnvelope (ACAP) — Offline Cryptographic Document Signing & Verification CLI"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -95,5 +94,17 @@ fn main() -> ExitCode {
             eprintln!("Error: {err:#}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::Cli;
+
+    #[test]
+    fn clap_command_tree_is_valid() {
+        Cli::command().debug_assert();
     }
 }
