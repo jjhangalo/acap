@@ -15,8 +15,8 @@ use zeroize::Zeroize;
 use acap_core::model::decode_hex_32;
 use acap_core::{
     create_sample_pdf, export_print_code, inspect, sign, stamp_pdf_for_print, verify,
-    GenerationStore, MandateRepository, PrintChannel, SignRequest, SystemClock, VerifyRequest,
-    MAX_CRITICAL_FIELDS_CBOR_BYTES,
+    GenerationStore, MandateRepository, PrintChannel, SignRequest, SystemClock, TrustFloorStore,
+    VerifyRequest, MAX_CRITICAL_FIELDS_CBOR_BYTES,
 };
 
 use crate::format::{format_inspect_report, format_verification_report};
@@ -76,6 +76,10 @@ pub struct SignArgs {
     #[arg(long)]
     pub store: Option<PathBuf>,
 
+    /// Optional directory persisting `trust_floor.json` anti-rollback state when `--store` is not used.
+    #[arg(long)]
+    pub trust_state_dir: Option<PathBuf>,
+
     /// Output path for the signed archival PDF.
     #[arg(long)]
     pub out: PathBuf,
@@ -121,6 +125,10 @@ pub struct VerifyArgs {
     /// Optional local/LAN `GenerationStore` directory for printed QR audit resolution.
     #[arg(long)]
     pub store: Option<PathBuf>,
+
+    /// Optional directory persisting `trust_floor.json` anti-rollback state when `--store` is not used.
+    #[arg(long)]
+    pub trust_state_dir: Option<PathBuf>,
 
     /// Optional expected contextual claims (`key=value`, repeatable) verified for divergences (v1.3 §2.3).
     #[arg(long = "expected-context")]
@@ -219,6 +227,13 @@ pub fn run_sign(args: SignArgs) -> Result<()> {
         None => None,
     };
 
+    let trust_floor = match &args.trust_state_dir {
+        Some(dir) => Some(TrustFloorStore::open(dir).with_context(|| {
+            format!("failed to open trust state dir '{}'", dir.display())
+        })?),
+        None => None,
+    };
+
     let mut author_secret = load_secret_key(&args.author_key)?;
     let clock = SystemClock;
 
@@ -233,6 +248,7 @@ pub fn run_sign(args: SignArgs) -> Result<()> {
         predecessor_manifest_hash,
         format_override: None,
         store: store.as_ref(),
+        trust_floor: trust_floor.as_ref(),
         clock: &clock,
     };
 
@@ -264,8 +280,11 @@ pub fn run_sign(args: SignArgs) -> Result<()> {
         output.critical_fields_cbor_bytes, MAX_CRITICAL_FIELDS_CBOR_BYTES
     );
     println!(
-        "  Trust Bundle    : {} (age={}d, stale={})",
-        output.trust_data.version, output.trust_data.age_days, output.trust_data.stale
+        "  Trust Bundle    : {} (seq={}, age={}d, stale={})",
+        output.trust_data.version,
+        output.trust_data.sequence,
+        output.trust_data.age_days,
+        output.trust_data.stale
     );
     if let Some(ref store_dir) = args.store {
         println!(
@@ -343,6 +362,13 @@ pub fn run_verify(args: VerifyArgs) -> Result<ExitCode> {
         None => None,
     };
 
+    let trust_floor = match &args.trust_state_dir {
+        Some(dir) => Some(TrustFloorStore::open(dir).with_context(|| {
+            format!("failed to open trust state dir '{}'", dir.display())
+        })?),
+        None => None,
+    };
+
     let expected_context = parse_key_value_pairs(&args.expected_context, "--expected-context")?;
     let clock = SystemClock;
 
@@ -353,6 +379,7 @@ pub fn run_verify(args: VerifyArgs) -> Result<ExitCode> {
         expected_context,
         local_org_id: args.local_org.as_deref(),
         store: store.as_ref(),
+        trust_floor: trust_floor.as_ref(),
         mandate_repo: mandate_repo.as_ref(),
         clock: &clock,
     };

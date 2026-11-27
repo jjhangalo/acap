@@ -38,4 +38,7 @@ pub use model::{
 };
 pub use pdf::{create_sample_pdf, PrintStampCaption};
 pub use qr::{format_short_code, QrPrintArtifact};
-pub use store::{GenerationStore, MandateRepository, StoreResolution, SyncReport, SyncState};
+pub use store::{
+    GenerationStore, MandateRepository, StoreResolution, SyncReport, SyncState, TrustFloor,
+    TrustFloorStore,
+};

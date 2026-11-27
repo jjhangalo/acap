@@ -18,7 +18,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{GrayImage, Luma};
 use serde_json::json;
 
-use acap_core::{EnvelopeBundle, VerificationResult, VerificationStatus};
+use acap_core::{EnvelopeBundle, TrustFloor, VerificationResult, VerificationStatus};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -880,4 +880,351 @@ fn cli_non_retroactive_revocation_and_predecessor_chain() {
     ]);
     assert!(!sign_revoked.status.success());
     assert!(!doc3_signed.exists());
+}
+
+#[test]
+fn cli_trust_bundle_sequence_and_persistent_anti_rollback() {
+    let tmp = TempDir::new("anti_rollback");
+    let root = tmp.path();
+
+    let hangalo_dir = root.join("hangalo");
+    let rogue_dir = root.join("rogue");
+    let org_dir = root.join("org");
+    let author_dir = root.join("author");
+    let store_dir = root.join("store");
+    let trust_state_dir = root.join("trust_state");
+
+    assert_ok(
+        &run_acap(&["distributor", "keygen", "--out-dir", &p(&hangalo_dir)]),
+        "hangalo keygen",
+    );
+    assert_ok(
+        &run_acap(&["distributor", "keygen", "--out-dir", &p(&rogue_dir)]),
+        "rogue keygen",
+    );
+    assert_ok(
+        &run_acap(&[
+            "org",
+            "keygen",
+            "--org-id",
+            "org_ao_300",
+            "--out-dir",
+            &p(&org_dir),
+        ]),
+        "org keygen",
+    );
+    let kid = "org_ao_300:usr_01:2026-11";
+    assert_ok(
+        &run_acap(&[
+            "org",
+            "author-keygen",
+            "--kid",
+            kid,
+            "--out-dir",
+            &p(&author_dir),
+        ]),
+        "author keygen",
+    );
+
+    let hangalo_sec = hangalo_dir.join("hangalo.sec");
+    let hangalo_pub = hangalo_dir.join("hangalo.pub");
+    let rogue_sec = rogue_dir.join("hangalo.sec");
+    let org_sec = org_dir.join("org.sec");
+    let org_pub_hex = fs::read_to_string(org_dir.join("org.pub"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let author_sec = author_dir.join("author.sec");
+    let author_pub_hex = fs::read_to_string(author_dir.join("author.pub"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let now = Utc::now();
+    let t_v1 = (now - Duration::minutes(2)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let t_v2 = (now - Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let t_poison = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+
+    // Build bundle v1 (sequence=1)
+    let reg_v1 = root.join("reg_v1.json");
+    fs::write(
+        &reg_v1,
+        serde_json::to_vec_pretty(&json!({
+            "version": "2026.11.27-v1",
+            "issued_at": t_v1,
+            "organizations": [{
+                "org_id": "org_ao_300",
+                "org_name": "Banco Solido SA",
+                "tax_id": "5300111222",
+                "org_root_pubkey_hex": org_pub_hex,
+                "pre_registered_author_keys": { kid: author_pub_hex }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let tb_v1 = root.join("tb_v1.acap-tb");
+    let b1_stdout = assert_ok(
+        &run_acap(&[
+            "distributor",
+            "build-bundle",
+            "--distributor-key",
+            &p(&hangalo_sec),
+            "--orgs-config",
+            &p(&reg_v1),
+            "--sequence",
+            "1",
+            "--out",
+            &p(&tb_v1),
+        ]),
+        "build bundle v1",
+    );
+    assert!(b1_stdout.contains("Sequence       : 1"));
+
+    // Build rogue unverified bundle with huge sequence=999999
+    let reg_poison = root.join("reg_poison.json");
+    fs::write(
+        &reg_poison,
+        serde_json::to_vec_pretty(&json!({
+            "version": "2099.01.01-poison",
+            "sequence": 999999,
+            "issued_at": t_poison,
+            "organizations": [{
+                "org_id": "org_ao_300",
+                "org_name": "Banco Solido SA",
+                "tax_id": "5300111222",
+                "org_root_pubkey_hex": org_pub_hex,
+                "pre_registered_author_keys": { kid: author_pub_hex }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let tb_poison = root.join("tb_poison.acap-tb");
+    assert_ok(
+        &run_acap(&[
+            "distributor",
+            "build-bundle",
+            "--distributor-key",
+            &p(&rogue_sec),
+            "--orgs-config",
+            &p(&reg_poison),
+            "--out",
+            &p(&tb_poison),
+        ]),
+        "build poison bundle",
+    );
+
+    // Build bundle v2 (sequence=2, revoking mnd_rb_1 after t_v1)
+    let reg_v2 = root.join("reg_v2.json");
+    fs::write(
+        &reg_v2,
+        serde_json::to_vec_pretty(&json!({
+            "version": "2026.11.27-v2",
+            "sequence": 2,
+            "issued_at": t_v2,
+            "organizations": [{
+                "org_id": "org_ao_300",
+                "org_name": "Banco Solido SA",
+                "tax_id": "5300111222",
+                "org_root_pubkey_hex": org_pub_hex,
+                "pre_registered_author_keys": { kid: author_pub_hex }
+            }],
+            "revoked_mandate_ids": {
+                "mnd_rb_1": (now + Duration::hours(2)).to_rfc3339_opts(SecondsFormat::Secs, true)
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let tb_v2 = root.join("tb_v2.acap-tb");
+    let b2_stdout = assert_ok(
+        &run_acap(&[
+            "distributor",
+            "build-bundle",
+            "--distributor-key",
+            &p(&hangalo_sec),
+            "--orgs-config",
+            &p(&reg_v2),
+            "--out",
+            &p(&tb_v2),
+        ]),
+        "build bundle v2",
+    );
+    assert!(b2_stdout.contains("Sequence       : 2"));
+
+    // Issue mandate & sample PDF
+    let mandate_path = root.join("mnd_rb_1.acap-mnd");
+    assert_ok(
+        &run_acap(&[
+            "org",
+            "issue-mandate",
+            "--org-key",
+            &p(&org_sec),
+            "--mandate-id",
+            "mnd_rb_1",
+            "--org-id",
+            "org_ao_300",
+            "--author-id",
+            "usr_01",
+            "--author-kid",
+            kid,
+            "--role",
+            "Diretor",
+            "--scope",
+            "payments",
+            "--valid-days",
+            "7",
+            "--out",
+            &p(&mandate_path),
+        ]),
+        "issue mandate",
+    );
+    let doc = root.join("doc.pdf");
+    assert_ok(&run_acap(&["demo-pdf", "--out", &p(&doc)]), "demo-pdf");
+
+    // 1. Unverified sign (no --distributor-pubkey) with poison seq=999999 MUST NOT write trust_floor.json
+    let signed_unverified = root.join("doc.unverified.pdf");
+    assert_ok(
+        &run_acap(&[
+            "sign",
+            &p(&doc),
+            "--author-key",
+            &p(&author_sec),
+            "--mandate",
+            &p(&mandate_path),
+            "--trust-bundle",
+            &p(&tb_poison),
+            "--trust-state-dir",
+            &p(&trust_state_dir),
+            "--out",
+            &p(&signed_unverified),
+        ]),
+        "unverified sign with poison bundle",
+    );
+    assert!(
+        !trust_state_dir.join("trust_floor.json").exists(),
+        "unverified sign must never create trust_floor.json"
+    );
+
+    // 2. Verified sign with v1 persists trust_floor.json (seq=1) in --store
+    let signed_v1 = root.join("doc.v1.pdf");
+    assert_ok(
+        &run_acap(&[
+            "sign",
+            &p(&doc),
+            "--author-key",
+            &p(&author_sec),
+            "--mandate",
+            &p(&mandate_path),
+            "--trust-bundle",
+            &p(&tb_v1),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+            "--store",
+            &p(&store_dir),
+            "--out",
+            &p(&signed_v1),
+        ]),
+        "verified sign v1",
+    );
+    let floor_v1: TrustFloor =
+        serde_json::from_slice(&fs::read(store_dir.join("trust_floor.json")).unwrap()).unwrap();
+    assert_eq!(floor_v1.max_sequence, 1);
+
+    let qr_png = root.join("doc.v1.qr.png");
+    assert_ok(
+        &run_acap(&["export-print", &p(&signed_v1), "--qr-out", &p(&qr_png)]),
+        "export-print",
+    );
+
+    // 3. Verify with v2 advances BOTH --store and standalone --trust-state-dir to max_sequence=2
+    let v2_res: VerificationResult = serde_json::from_str(&assert_ok(
+        &run_acap(&[
+            "verify",
+            &p(&signed_v1),
+            "--trust-bundle",
+            &p(&tb_v2),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+            "--store",
+            &p(&store_dir),
+            "--json",
+        ]),
+        "verify digital with v2",
+    ))
+    .unwrap();
+    assert!(v2_res.is_valid);
+    assert_eq!(v2_res.trust_data.sequence, 2);
+    let floor_v2: TrustFloor =
+        serde_json::from_slice(&fs::read(store_dir.join("trust_floor.json")).unwrap()).unwrap();
+    assert_eq!(floor_v2.max_sequence, 2);
+
+    assert_ok(
+        &run_acap(&[
+            "verify",
+            &p(&qr_png),
+            "--trust-bundle",
+            &p(&tb_v2),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+            "--trust-state-dir",
+            &p(&trust_state_dir),
+        ]),
+        "verify qr with v2 and trust-state-dir",
+    );
+    let state_floor_v2: TrustFloor =
+        serde_json::from_slice(&fs::read(trust_state_dir.join("trust_floor.json")).unwrap())
+            .unwrap();
+    assert_eq!(state_floor_v2.max_sequence, 2);
+
+    // 4. Rolled-back bundle v1 MUST be rejected by both `sign` and `verify` (store & trust-state-dir)
+    let rollback_sign = run_acap(&[
+        "sign",
+        &p(&doc),
+        "--author-key",
+        &p(&author_sec),
+        "--mandate",
+        &p(&mandate_path),
+        "--trust-bundle",
+        &p(&tb_v1),
+        "--distributor-pubkey",
+        &p(&hangalo_pub),
+        "--store",
+        &p(&store_dir),
+        "--out",
+        &p(&root.join("blocked.pdf")),
+    ]);
+    assert!(!rollback_sign.status.success());
+    assert!(
+        String::from_utf8_lossy(&rollback_sign.stderr).contains("trust bundle rollback rejected")
+    );
+
+    let rollback_verify_store = run_acap(&[
+        "verify",
+        &p(&signed_v1),
+        "--trust-bundle",
+        &p(&tb_v1),
+        "--distributor-pubkey",
+        &p(&hangalo_pub),
+        "--store",
+        &p(&store_dir),
+    ]);
+    assert_eq!(rollback_verify_store.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rollback_verify_store.stderr)
+        .contains("trust bundle rollback rejected"));
+
+    let rollback_verify_state = run_acap(&[
+        "verify",
+        &p(&qr_png),
+        "--trust-bundle",
+        &p(&tb_v1),
+        "--distributor-pubkey",
+        &p(&hangalo_pub),
+        "--trust-state-dir",
+        &p(&trust_state_dir),
+    ]);
+    assert_eq!(rollback_verify_state.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rollback_verify_state.stderr)
+        .contains("trust bundle rollback rejected"));
 }

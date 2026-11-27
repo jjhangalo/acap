@@ -37,6 +37,17 @@ pub enum AcapError {
     #[error("trust bundle is {age_days} days old and blocked for signing until reinstalled")]
     TrustBundleExpiredForSigning { age_days: i64 },
 
+    /// Local anti-rollback floor rejected a downgraded or older trust bundle.
+    #[error(
+        "trust bundle rollback rejected: bundle (sequence={bundle_seq}, issued_at={bundle_issued_at}) is older than persisted floor (max_sequence={floor_seq}, max_issued_at={floor_issued_at})"
+    )]
+    TrustBundleRollbackRejected {
+        bundle_seq: u64,
+        bundle_issued_at: String,
+        floor_seq: u64,
+        floor_issued_at: String,
+    },
+
     /// Active clock governance detected a system clock anomaly; exact expected time is intentionally omitted (v1.3 §4.3).
     #[error("system date/time alteration detected; please correct the system clock before signing")]
     ClockAnomalyBlocked,

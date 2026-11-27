@@ -24,7 +24,7 @@ use crate::model::{
 };
 use crate::pdf::{self, PrintStampCaption};
 use crate::qr::{self, QrPrintArtifact};
-use crate::store::{GenerationStore, MandateRepository, StoreResolution};
+use crate::store::{GenerationStore, MandateRepository, StoreResolution, TrustFloorStore};
 
 /// Input parameters for signing a document via [`sign`].
 pub struct SignRequest<'a> {
@@ -48,6 +48,9 @@ pub struct SignRequest<'a> {
     pub format_override: Option<String>,
     /// Optional `GenerationStore` where the signed record is persisted immediately (v1.4 §3).
     pub store: Option<&'a GenerationStore>,
+    /// Optional persistent `TrustFloorStore` enforcing anti-rollback (`trust_floor.json`).
+    /// When `None` and `store` is `Some(s)`, defaults automatically to `s.trust_floor_store()`.
+    pub trust_floor: Option<&'a TrustFloorStore>,
     /// Clock provider enforcing active clock governance and staleness policy.
     pub clock: &'a dyn ClockProvider,
 }
@@ -88,10 +91,23 @@ pub struct VerifyRequest<'a> {
     pub local_org_id: Option<&'a str>,
     /// Optional `GenerationStore` used to resolve printed QR `envelope_sha256` records.
     pub store: Option<&'a GenerationStore>,
+    /// Optional persistent `TrustFloorStore` enforcing anti-rollback (`trust_floor.json`).
+    /// When `None` and `store` is `Some(s)`, defaults automatically to `s.trust_floor_store()`.
+    pub trust_floor: Option<&'a TrustFloorStore>,
     /// Optional local `MandateRepository` containing imported `.acap-mnd` files (v1.3 §3.1).
     pub mandate_repo: Option<&'a MandateRepository>,
     /// Clock provider for freshness and clock-status reporting (never blocks verification).
     pub clock: &'a dyn ClockProvider,
+}
+
+fn resolve_trust_floor(
+    explicit_floor: Option<&TrustFloorStore>,
+    store: Option<&GenerationStore>,
+) -> Option<TrustFloorStore> {
+    match explicit_floor {
+        Some(tf) => Some(tf.clone()),
+        None => store.map(GenerationStore::trust_floor_store),
+    }
 }
 
 /// Signs a PDF document, unconditionally embedding `mandate_cose`, `attestation_cose`, and
@@ -103,9 +119,23 @@ pub fn sign(req: &SignRequest<'_>) -> Result<SignOutput> {
         None => inspect_trust_bundle_unverified(req.trust_bundle_cose)?,
     };
 
-    // 2. Enforce clock governance & asymmetric staleness policy (may block sign())
+    // 2. Enforce persistent anti-rollback floor BEFORE staleness/clock checks so downgraded
+    //    bundles always fail with TrustBundleRollbackRejected. Never advance floor from an
+    //    unverified bundle (`distributor_pubkey == None`) to prevent floor-poisoning DoS.
+    let effective_floor = resolve_trust_floor(req.trust_floor, req.store);
+    if let Some(ref floor) = effective_floor {
+        floor.check_against_floor(&trust_bundle)?;
+    }
+
+    // 3. Enforce clock governance & asymmetric staleness policy (may block sign())
     let (signed_at, trust_data, clock_status) =
         clock::check_signing_policy(req.clock, &trust_bundle)?;
+
+    if req.distributor_pubkey.is_some() {
+        if let Some(ref floor) = effective_floor {
+            floor.check_and_advance(&trust_bundle, signed_at)?;
+        }
+    }
 
     let mut advisories = Vec::new();
     collect_trust_and_clock_advisories(&trust_data, clock_status, &mut advisories);
@@ -393,10 +423,13 @@ pub fn verify(req: &VerifyRequest<'_>) -> Result<VerificationResult> {
 
 /// Verifies a digital PDF document containing an embedded JUMBF `AuthorityEnvelope` (v1.0 & v1.3).
 pub fn verify_digital(req: &VerifyRequest<'_>) -> Result<VerificationResult> {
-    // 1. Authenticate trust bundle against pinned Hangalo distributor public key
+    // 1. Authenticate trust bundle against pinned Hangalo distributor public key & enforce anti-rollback floor
     let (trust_bundle, _) = verify_trust_bundle(req.trust_bundle_cose, req.distributor_pubkey)?;
     let (verified_at, trust_data, clock_status) =
         clock::check_verification_policy(req.clock, &trust_bundle);
+    if let Some(floor) = resolve_trust_floor(req.trust_floor, req.store) {
+        floor.check_and_advance(&trust_bundle, verified_at)?;
+    }
 
     let mut advisories = Vec::new();
     collect_trust_and_clock_advisories(&trust_data, clock_status, &mut advisories);
@@ -856,10 +889,13 @@ pub fn verify_digital(req: &VerifyRequest<'_>) -> Result<VerificationResult> {
 
 /// Verifies a captured image (PNG/JPEG photo or scan) of a printed ACAP QR code (v1.2, v1.3, v1.4).
 pub fn verify_printed_image(req: &VerifyRequest<'_>) -> Result<VerificationResult> {
-    // 1. Authenticate trust bundle against pinned Hangalo distributor public key
+    // 1. Authenticate trust bundle against pinned Hangalo distributor public key & enforce anti-rollback floor
     let (trust_bundle, _) = verify_trust_bundle(req.trust_bundle_cose, req.distributor_pubkey)?;
     let (verified_at, trust_data, clock_status) =
         clock::check_verification_policy(req.clock, &trust_bundle);
+    if let Some(floor) = resolve_trust_floor(req.trust_floor, req.store) {
+        floor.check_and_advance(&trust_bundle, verified_at)?;
+    }
 
     let mut advisories = Vec::new();
     collect_trust_and_clock_advisories(&trust_data, clock_status, &mut advisories);
@@ -1658,6 +1694,7 @@ mod tests {
 
             let trust_bundle_payload = TrustBundlePayload {
                 version: "2026-10-14".into(),
+                sequence: 1,
                 issued_at: t0,
                 organizations: vec![OrganizationRecord {
                     org_id: org_id.clone(),
@@ -1735,6 +1772,7 @@ mod tests {
                 predecessor_manifest_hash: None,
                 format_override: None,
                 store,
+                trust_floor: None,
                 clock: &clock,
             };
             sign(&req).unwrap()
@@ -1779,6 +1817,7 @@ mod tests {
             expected_context: expected_ctx,
             local_org_id: Some(&fx.org_id),
             store: Some(&store),
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -1804,6 +1843,7 @@ mod tests {
             expected_context: wrong_ctx,
             local_org_id: Some(&fx.org_id),
             store: Some(&store),
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -1838,6 +1878,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -1855,6 +1896,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -1873,6 +1915,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -1899,6 +1942,7 @@ mod tests {
             predecessor_manifest_hash: None,
             format_override: None,
             store: None,
+            trust_floor: None,
             clock: &clock_400,
         })
         .unwrap_err();
@@ -1915,6 +1959,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &clock_400,
         })
@@ -1942,6 +1987,7 @@ mod tests {
             predecessor_manifest_hash: None,
             format_override: None,
             store: None,
+            trust_floor: None,
             clock: &clock_m2m,
         })
         .unwrap();
@@ -1960,6 +2006,7 @@ mod tests {
             predecessor_manifest_hash: None,
             format_override: None,
             store: None,
+            trust_floor: None,
             clock: &clock_m2h,
         })
         .unwrap_err();
@@ -1972,6 +2019,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &clock_m2h,
         })
@@ -2009,6 +2057,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2028,6 +2077,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2049,6 +2099,7 @@ mod tests {
                 predecessor_manifest_hash: None,
                 format_override: None,
                 store: None,
+                trust_floor: None,
                 clock: &sign_clock,
             })
             .unwrap_err(),
@@ -2074,6 +2125,7 @@ mod tests {
             predecessor_manifest_hash: None,
             format_override: None,
             store: None,
+            trust_floor: None,
             clock: &clock,
         })
         .unwrap_err();
@@ -2121,6 +2173,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some("org_external_999"),
             store: Some(&full_store),
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2141,6 +2194,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some(&fx.org_id),
             store: Some(&full_store),
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2160,6 +2214,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some(&fx.org_id),
             store: Some(&outdated_store),
+            trust_floor: None,
             mandate_repo: Some(&mnd_repo),
             clock: &v_clock,
         })
@@ -2180,6 +2235,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some(&fx.org_id),
             store: Some(&synced_empty_store),
+            trust_floor: None,
             mandate_repo: Some(&mnd_repo),
             clock: &v_clock,
         })
@@ -2204,6 +2260,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some(&fx.org_id),
             store: Some(&full_store),
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2262,6 +2319,7 @@ mod tests {
             predecessor_manifest_hash: None,
             format_override: None,
             store: None,
+            trust_floor: None,
             clock: &late_clock,
         })
         .unwrap_err();
@@ -2300,6 +2358,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some(&fx.org_id),
             store: Some(&store),
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2369,6 +2428,7 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some(&fx.org_id),
             store: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2380,6 +2440,331 @@ mod tests {
             .advisories
             .iter()
             .any(|a| a.code == "PRINT_PROJECTION_MISMATCH"));
+
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn trust_floor_blocks_rolled_back_revocation_bypass_across_sign_and_verify() {
+        let fx = TestFixture::new();
+        let store_dir = temp_dir("rollback_store");
+        let explicit_floor_dir = temp_dir("rollback_explicit_floor");
+        let store = GenerationStore::open(&store_dir).unwrap();
+        let explicit_floor = TrustFloorStore::open(&explicit_floor_dir).unwrap();
+
+        // 1. Sign a document at day 1 with bundle v1 (sequence=1) -> persists floor v1 in store
+        let sign_out = fx.sign_default(fx.t0 + Duration::days(1), Some(&store));
+        let qr_art = export_print_code(&sign_out.signed_document, PrintChannel::Qr).unwrap();
+        assert_eq!(sign_out.trust_data.sequence, 1);
+        assert_eq!(
+            store.trust_floor_store().read_floor().unwrap().unwrap().max_sequence,
+            1
+        );
+
+        // 2. Hangalo issues bundle v2 (sequence=2, issued_at=t0+3d) revoking mnd_7f2a19 effective t0+3d
+        let mut tb_v2 = fx.trust_bundle_payload.clone();
+        tb_v2.version = "2026-10-17".into();
+        tb_v2.sequence = 2;
+        tb_v2.issued_at = fx.t0 + Duration::days(3);
+        tb_v2
+            .revoked_mandate_ids
+            .insert("mnd_7f2a19".into(), fx.t0 + Duration::days(3));
+        let tb_v2_cose =
+            sign_trust_bundle(&tb_v2, fx.dist_kp.secret_bytes(), "hangalo-root").unwrap();
+
+        // 3. Verifying day-1 document against bundle v2 advances both store floor and explicit floor to v2
+        let v_clock = FixedClock::new(fx.t0 + Duration::days(4));
+        let v_res = verify(&VerifyRequest {
+            input_bytes: &sign_out.signed_document,
+            trust_bundle_cose: &tb_v2_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: Some(&store),
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &v_clock,
+        })
+        .unwrap();
+        assert!(v_res.is_valid);
+        assert_eq!(v_res.trust_data.sequence, 2);
+        assert_eq!(
+            store.trust_floor_store().read_floor().unwrap().unwrap().max_sequence,
+            2
+        );
+
+        let v_qr_v2 = verify_printed_image(&VerifyRequest {
+            input_bytes: &qr_art.png_bytes,
+            trust_bundle_cose: &tb_v2_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: None,
+            trust_floor: Some(&explicit_floor),
+            mandate_repo: None,
+            clock: &v_clock,
+        })
+        .unwrap();
+        assert!(v_qr_v2.is_valid);
+        assert_eq!(explicit_floor.read_floor().unwrap().unwrap().max_sequence, 2);
+
+        // 4. Subsequent sign() with rolled-back bundle v1 MUST fail with TrustBundleRollbackRejected
+        let sign_rollback_err = sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &fx.mandate_cose,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: Some(&store),
+            trust_floor: None,
+            clock: &v_clock,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            sign_rollback_err,
+            AcapError::TrustBundleRollbackRejected {
+                bundle_seq: 1,
+                floor_seq: 2,
+                ..
+            }
+        ));
+
+        // 5. Subsequent verify() (both digital PDF and printed QR) with rolled-back bundle v1 MUST fail
+        let verify_dig_err = verify_digital(&VerifyRequest {
+            input_bytes: &sign_out.signed_document,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: Some(&store),
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &v_clock,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            verify_dig_err,
+            AcapError::TrustBundleRollbackRejected {
+                bundle_seq: 1,
+                floor_seq: 2,
+                ..
+            }
+        ));
+
+        let verify_qr_err = verify_printed_image(&VerifyRequest {
+            input_bytes: &qr_art.png_bytes,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: None,
+            trust_floor: Some(&explicit_floor),
+            mandate_repo: None,
+            clock: &v_clock,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            verify_qr_err,
+            AcapError::TrustBundleRollbackRejected {
+                bundle_seq: 1,
+                floor_seq: 2,
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = fs::remove_dir_all(&explicit_floor_dir);
+    }
+
+    #[test]
+    fn unverified_sign_never_poisons_trust_floor_but_still_enforces_existing_floor() {
+        let fx = TestFixture::new();
+        let floor_dir = temp_dir("anti_poison_floor");
+        let floor_store = TrustFloorStore::open(&floor_dir).unwrap();
+
+        // Attacker crafts a fake unverified bundle signed by a rogue key with huge sequence/future date
+        let rogue_dist = Keypair::generate();
+        let mut poisoned_tb = fx.trust_bundle_payload.clone();
+        poisoned_tb.version = "2099-01-01-dos".into();
+        poisoned_tb.sequence = 999_999;
+        poisoned_tb.issued_at = fx.t0 + Duration::days(30);
+        let poisoned_cose =
+            sign_trust_bundle(&poisoned_tb, rogue_dist.secret_bytes(), "rogue").unwrap();
+
+        let future_mnd = MandatePayload {
+            issued_at: fx.t0,
+            expires_at: fx.t0 + Duration::days(60),
+            ..fx.mandate_payload.clone()
+        };
+        let future_mnd_cose = sign_mandate(&future_mnd, fx.org_kp.secret_bytes()).unwrap();
+
+        // 1. Unverified sign (distributor_pubkey: None) succeeds locally WITHOUT writing trust_floor.json
+        let poison_clock = FixedClock::new(fx.t0 + Duration::days(31));
+        sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &future_mnd_cose,
+            trust_bundle_cose: &poisoned_cose,
+            distributor_pubkey: None,
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: None,
+            trust_floor: Some(&floor_store),
+            clock: &poison_clock,
+        })
+        .unwrap();
+        assert_eq!(
+            floor_store.read_floor().unwrap(),
+            None,
+            "unverified bundle MUST NOT create or advance trust_floor.json"
+        );
+
+        // 2. Legitimate Hangalo-authenticated bundle v2 (seq=2) advances floor cleanly
+        let mut tb_v2 = fx.trust_bundle_payload.clone();
+        tb_v2.sequence = 2;
+        tb_v2.issued_at = fx.t0 + Duration::days(2);
+        let tb_v2_cose =
+            sign_trust_bundle(&tb_v2, fx.dist_kp.secret_bytes(), "hangalo-root").unwrap();
+        let day3_clock = FixedClock::new(fx.t0 + Duration::days(3));
+        sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &fx.mandate_cose,
+            trust_bundle_cose: &tb_v2_cose,
+            distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: None,
+            trust_floor: Some(&floor_store),
+            clock: &day3_clock,
+        })
+        .unwrap();
+        assert_eq!(floor_store.read_floor().unwrap().unwrap().max_sequence, 2);
+
+        // 3. Another unverified sign with poisoned seq=999_999 still does NOT advance max_sequence beyond 2
+        sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &future_mnd_cose,
+            trust_bundle_cose: &poisoned_cose,
+            distributor_pubkey: None,
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: None,
+            trust_floor: Some(&floor_store),
+            clock: &poison_clock,
+        })
+        .unwrap();
+        assert_eq!(floor_store.read_floor().unwrap().unwrap().max_sequence, 2);
+
+        // 4. Unverified sign with rolled-back bundle v1 (seq=1 < 2) IS blocked by check_against_floor!
+        let unverified_rollback_err = sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &fx.mandate_cose,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: None,
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: None,
+            trust_floor: Some(&floor_store),
+            clock: &day3_clock,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            unverified_rollback_err,
+            AcapError::TrustBundleRollbackRejected {
+                bundle_seq: 1,
+                floor_seq: 2,
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&floor_dir);
+    }
+
+    #[test]
+    fn persisted_floor_at_400_days_allows_same_bundle_verify_while_blocking_sign() {
+        let fx = TestFixture::new();
+        let store_dir = temp_dir("floor_400d");
+        let store = GenerationStore::open(&store_dir).unwrap();
+
+        // Day 1: sign document and persist floor (seq=1, issued_at=t0)
+        let sign_out = fx.sign_default(fx.t0 + Duration::days(1), Some(&store));
+        let qr_art = export_print_code(&sign_out.signed_document, PrintChannel::Qr).unwrap();
+        assert_eq!(
+            store.trust_floor_store().read_floor().unwrap().unwrap().max_sequence,
+            1
+        );
+
+        // Day 400 with the SAME bundle (`bundle == floor`):
+        // sign() fails with TrustBundleExpiredForSigning (NOT TrustBundleRollbackRejected)
+        let clock_400 = FixedClock::new(fx.t0 + Duration::days(400));
+        let sign_err = sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &fx.mandate_cose,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: Some(&store),
+            trust_floor: None,
+            clock: &clock_400,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            sign_err,
+            AcapError::TrustBundleExpiredForSigning { age_days: 400 }
+        ));
+
+        // verify() (both digital PDF and printed QR) with `store` enabled STILL SUCCEEDS with stale: true
+        let v_dig = verify(&VerifyRequest {
+            input_bytes: &sign_out.signed_document,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: Some(&store),
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &clock_400,
+        })
+        .unwrap();
+        assert!(v_dig.is_valid);
+        assert!(v_dig.trust_data.stale);
+        assert_eq!(v_dig.trust_data.age_days, 400);
+        assert_eq!(v_dig.trust_data.staleness_tier, StalenessTier::ExpiredForSign);
+
+        let v_qr = verify(&VerifyRequest {
+            input_bytes: &qr_art.png_bytes,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: Some(&store),
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &clock_400,
+        })
+        .unwrap();
+        assert!(v_qr.is_valid);
+        assert!(v_qr.trust_data.stale);
+        assert_eq!(v_qr.trust_data.age_days, 400);
 
         let _ = fs::remove_dir_all(&store_dir);
     }

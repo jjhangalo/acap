@@ -52,6 +52,10 @@ pub struct BuildBundleArgs {
     #[arg(long)]
     pub version: Option<String>,
 
+    /// Optional monotonic TrustBundle sequence number (overrides `sequence` in JSON config; defaults to `1`).
+    #[arg(long)]
+    pub sequence: Option<u64>,
+
     /// Optional COSE protected `kid` for the distributor key (defaults to config or `hangalo-root`).
     #[arg(long)]
     pub distributor_kid: Option<String>,
@@ -66,6 +70,8 @@ pub struct BuildBundleArgs {
 struct RegistryConfig {
     #[serde(default)]
     version: Option<String>,
+    #[serde(default)]
+    sequence: Option<u64>,
     #[serde(default)]
     issued_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -146,6 +152,7 @@ fn run_build_bundle(args: BuildBundleArgs) -> Result<()> {
         .version
         .or(config.version)
         .unwrap_or_else(|| format!("tb-{}", issued_at.format("%Y.%m.%d")));
+    let sequence = args.sequence.or(config.sequence).unwrap_or(1);
     let distributor_kid = args
         .distributor_kid
         .or(config.distributor_kid)
@@ -169,6 +176,7 @@ fn run_build_bundle(args: BuildBundleArgs) -> Result<()> {
 
     let payload = TrustBundlePayload {
         version: version.clone(),
+        sequence,
         issued_at,
         organizations,
         revoked_kids: config.revoked_kids,
@@ -185,6 +193,7 @@ fn run_build_bundle(args: BuildBundleArgs) -> Result<()> {
     println!("Built signed TrustBundle:");
     println!("  Output         : {} ({} bytes)", args.out.display(), bundle_bytes.len());
     println!("  Version        : {version}");
+    println!("  Sequence       : {sequence}");
     println!(
         "  Issued At      : {}",
         issued_at.to_rfc3339_opts(SecondsFormat::Secs, true)
