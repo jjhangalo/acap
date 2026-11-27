@@ -1,9 +1,11 @@
-//! Append-only content-addressed LAN `GenerationStore` and local `MandateRepository` (v1.3 §3.1, v1.4 §3–4, v1.5 §4).
+//! Append-only content-addressed LAN `GenerationStore`, persistent `TrustFloorStore`, and local
+//! `MandateRepository` (v1.3 §3.1, v1.4 §3–4, v1.5 §4 & §6).
 //!
 //! Disk layout of a `GenerationStore`:
 //! ```text
 //! <store_root>/
 //!   ├── sync_state.json
+//!   ├── trust_floor.json
 //!   └── records/
 //!         └── <sha256[0..2]>/
 //!               └── <sha256>.cbor
@@ -16,7 +18,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{
@@ -99,6 +101,11 @@ impl GenerationStore {
     /// Path to `sync_state.json`.
     pub fn sync_state_path(&self) -> PathBuf {
         self.root.join("sync_state.json")
+    }
+
+    /// Returns a [`TrustFloorStore`] backed by `<store_root>/trust_floor.json`.
+    pub fn trust_floor_store(&self) -> TrustFloorStore {
+        TrustFloorStore::new(&self.root)
     }
 
     /// Persists an immutable `GenerationRecord` using atomic temp-file write + rename.
@@ -425,6 +432,144 @@ impl MandateRepository {
     }
 }
 
+/// Monotonic anti-rollback watermark persisted in `<dir>/trust_floor.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustFloor {
+    pub max_sequence: u64,
+    pub max_issued_at: DateTime<Utc>,
+    pub last_version: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Persistent anti-rollback store backed by `<dir>/trust_floor.json` using atomic writes.
+#[derive(Debug, Clone)]
+pub struct TrustFloorStore {
+    dir: PathBuf,
+}
+
+impl TrustFloorStore {
+    /// Creates a `TrustFloorStore` handle pointing to `dir` (`<dir>/trust_floor.json`).
+    pub fn new(dir: impl AsRef<Path>) -> Self {
+        Self {
+            dir: dir.as_ref().to_path_buf(),
+        }
+    }
+
+    /// Opens or initializes `dir` on disk and returns a `TrustFloorStore` backed by `<dir>/trust_floor.json`.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+        Ok(Self { dir })
+    }
+
+    /// Returns the directory containing `trust_floor.json`.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Returns the full path to `<dir>/trust_floor.json`.
+    pub fn floor_path(&self) -> PathBuf {
+        self.dir.join("trust_floor.json")
+    }
+
+    /// Reads `<dir>/trust_floor.json`, returning `Ok(None)` if not yet created.
+    ///
+    /// Fails closed with `Err(AcapError::Store(...))` if `trust_floor.json` exists on disk
+    /// but is unreadable, corrupted, or unparseable.
+    pub fn read_floor(&self) -> Result<Option<TrustFloor>> {
+        let path = self.floor_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(|e| {
+            AcapError::Store(format!(
+                "failed to read trust_floor.json at {}: {e}",
+                path.display()
+            ))
+        })?;
+        let floor: TrustFloor = serde_json::from_slice(&bytes).map_err(|e| {
+            AcapError::Store(format!(
+                "corrupted trust_floor.json at {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(Some(floor))
+    }
+
+    /// Validates `bundle` against any persisted `trust_floor.json` without advancing the floor.
+    ///
+    /// Rejects with [`AcapError::TrustBundleRollbackRejected`] if
+    /// `bundle.sequence < floor.max_sequence || bundle.issued_at < floor.max_issued_at`.
+    pub fn check_against_floor(&self, bundle: &TrustBundlePayload) -> Result<()> {
+        if let Some(floor) = self.read_floor()? {
+            Self::ensure_not_rolled_back(bundle, &floor)?;
+        }
+        Ok(())
+    }
+
+    /// Validates `bundle` against any persisted `trust_floor.json` and atomically advances the
+    /// persisted watermark when no floor exists yet or when
+    /// `bundle.sequence > floor.max_sequence || bundle.issued_at > floor.max_issued_at`.
+    ///
+    /// Security invariant: callers MUST cryptographically authenticate `bundle` against the pinned
+    /// distributor public key (`hangalo.pub`) BEFORE calling `check_and_advance`.
+    pub fn check_and_advance(
+        &self,
+        bundle: &TrustBundlePayload,
+        now: DateTime<Utc>,
+    ) -> Result<TrustFloor> {
+        match self.read_floor()? {
+            None => {
+                let floor = TrustFloor {
+                    max_sequence: bundle.sequence,
+                    max_issued_at: bundle.issued_at,
+                    last_version: bundle.version.clone(),
+                    updated_at: now,
+                };
+                self.write_floor(&floor)?;
+                Ok(floor)
+            }
+            Some(floor) => {
+                Self::ensure_not_rolled_back(bundle, &floor)?;
+                if bundle.sequence > floor.max_sequence || bundle.issued_at > floor.max_issued_at {
+                    let updated = TrustFloor {
+                        max_sequence: bundle.sequence,
+                        max_issued_at: bundle.issued_at,
+                        last_version: bundle.version.clone(),
+                        updated_at: now,
+                    };
+                    self.write_floor(&updated)?;
+                    Ok(updated)
+                } else {
+                    Ok(floor)
+                }
+            }
+        }
+    }
+
+    fn ensure_not_rolled_back(bundle: &TrustBundlePayload, floor: &TrustFloor) -> Result<()> {
+        if bundle.sequence < floor.max_sequence || bundle.issued_at < floor.max_issued_at {
+            return Err(AcapError::TrustBundleRollbackRejected {
+                bundle_seq: bundle.sequence,
+                bundle_issued_at: bundle
+                    .issued_at
+                    .to_rfc3339_opts(SecondsFormat::AutoSi, true),
+                floor_seq: floor.max_sequence,
+                floor_issued_at: floor
+                    .max_issued_at
+                    .to_rfc3339_opts(SecondsFormat::AutoSi, true),
+            });
+        }
+        Ok(())
+    }
+
+    fn write_floor(&self, floor: &TrustFloor) -> Result<()> {
+        let json = serde_json::to_vec_pretty(floor)
+            .map_err(|e| AcapError::Store(format!("failed to serialize trust_floor.json: {e}")))?;
+        atomic_write_file(&self.floor_path(), &json)
+    }
+}
+
 /// Atomically writes `data` to `dest` via sibling temp file + `sync_all` + `rename`.
 fn atomic_write_file(dest: &Path, data: &[u8]) -> Result<()> {
     let parent = dest.parent().ok_or_else(|| {
@@ -587,6 +732,346 @@ mod tests {
         assert!(matches!(
             store.resolve_print_projection(&int_proj, Some("org_local")),
             StoreResolution::InternalTampered { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generation_record_cbor_encodes_cose_blobs_as_bstr_and_shrinks_size() {
+        use crate::crypto::{decode_cbor_value, encode_deterministic_cbor_value};
+        use ciborium::value::{Integer, Value as CborValue};
+
+        let ts = Utc.with_ymd_and_hms(2026, 10, 14, 12, 0, 0).unwrap();
+        let mandate_cose: Vec<u8> = (0u8..=255).collect();
+        let attestation_cose: Vec<u8> = (0u8..=255).rev().collect();
+        let print_cose: Vec<u8> = (0u16..300).map(|i| (i * 37 % 256) as u8).collect();
+        let envelope_sha256 = sha256(&attestation_cose);
+
+        let rec = GenerationRecord {
+            envelope_sha256,
+            org_id: "org_ao_5412093".to_string(),
+            recorded_at: ts,
+            mandate_cose: mandate_cose.clone(),
+            attestation_cose: attestation_cose.clone(),
+            print_cose: print_cose.clone(),
+        };
+
+        let cbor_bytes = to_deterministic_cbor(&rec).unwrap();
+        let decoded_val = decode_cbor_value(&cbor_bytes).unwrap();
+        let entries = match decoded_val {
+            CborValue::Map(m) => m,
+            other => panic!("expected CBOR Map for GenerationRecord, got {other:?}"),
+        };
+
+        let find_field = |name: &str| -> &CborValue {
+            entries
+                .iter()
+                .find_map(|(k, v)| match k {
+                    CborValue::Text(s) if s == name => Some(v),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing field {name}"))
+        };
+
+        assert_eq!(
+            find_field("envelope_sha256"),
+            &CborValue::Bytes(envelope_sha256.to_vec())
+        );
+        assert_eq!(find_field("mandate_cose"), &CborValue::Bytes(mandate_cose.clone()));
+        assert_eq!(
+            find_field("attestation_cose"),
+            &CborValue::Bytes(attestation_cose.clone())
+        );
+        assert_eq!(find_field("print_cose"), &CborValue::Bytes(print_cose.clone()));
+
+        // Compare against legacy Major Type 4 array<uint> encoding (values >= 24 take 2 bytes each)
+        let to_uint_array = |bytes: &[u8]| -> CborValue {
+            CborValue::Array(
+                bytes
+                    .iter()
+                    .map(|&b| CborValue::Integer(Integer::from(b)))
+                    .collect(),
+            )
+        };
+        let legacy_map = CborValue::Map(vec![
+            (
+                CborValue::Text("envelope_sha256".into()),
+                CborValue::Bytes(envelope_sha256.to_vec()),
+            ),
+            (
+                CborValue::Text("org_id".into()),
+                CborValue::Text(rec.org_id.clone()),
+            ),
+            (
+                CborValue::Text("recorded_at".into()),
+                CborValue::Text(ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            ),
+            (
+                CborValue::Text("mandate_cose".into()),
+                to_uint_array(&mandate_cose),
+            ),
+            (
+                CborValue::Text("attestation_cose".into()),
+                to_uint_array(&attestation_cose),
+            ),
+            (
+                CborValue::Text("print_cose".into()),
+                to_uint_array(&print_cose),
+            ),
+        ]);
+        let legacy_bytes = encode_deterministic_cbor_value(&legacy_map).unwrap();
+
+        // Canonical bstr saves ~1 byte per byte >= 24 across all three COSE blobs (>700 bytes saved here)
+        assert!(
+            cbor_bytes.len() + 700 < legacy_bytes.len(),
+            "expected canonical bstr ({}) to be much smaller than uint array ({})",
+            cbor_bytes.len(),
+            legacy_bytes.len()
+        );
+        assert_eq!(from_cbor::<GenerationRecord>(&cbor_bytes).unwrap(), rec);
+    }
+
+    #[test]
+    fn legacy_uint_array_generation_record_decodes_and_rejects_out_of_range_ints() {
+        use crate::crypto::{decode_cbor_value, encode_deterministic_cbor_value};
+        use ciborium::value::{Integer, Value as CborValue};
+
+        let ts = Utc.with_ymd_and_hms(2026, 10, 14, 12, 30, 0).unwrap();
+        let expected = make_record("org_legacy", &[0x00, 0x17, 0x18, 0xd2, 0xff], ts);
+
+        let build_legacy_map = |mandate_items: Vec<CborValue>, att_items: Vec<CborValue>| {
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("envelope_sha256".into()),
+                    CborValue::Bytes(expected.envelope_sha256.to_vec()),
+                ),
+                (
+                    CborValue::Text("org_id".into()),
+                    CborValue::Text(expected.org_id.clone()),
+                ),
+                (
+                    CborValue::Text("recorded_at".into()),
+                    CborValue::Text(ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                ),
+                (
+                    CborValue::Text("mandate_cose".into()),
+                    CborValue::Array(mandate_items),
+                ),
+                (
+                    CborValue::Text("attestation_cose".into()),
+                    CborValue::Array(att_items),
+                ),
+                (
+                    CborValue::Text("print_cose".into()),
+                    CborValue::Array(
+                        expected
+                            .print_cose
+                            .iter()
+                            .map(|&b| CborValue::Integer(Integer::from(b)))
+                            .collect(),
+                    ),
+                ),
+            ])
+        };
+
+        let valid_mandate_arr: Vec<CborValue> = expected
+            .mandate_cose
+            .iter()
+            .map(|&b| CborValue::Integer(Integer::from(b)))
+            .collect();
+        let valid_att_arr: Vec<CborValue> = expected
+            .attestation_cose
+            .iter()
+            .map(|&b| CborValue::Integer(Integer::from(b)))
+            .collect();
+
+        // 1. Valid legacy 0..=255 integer arrays decode seamlessly and re-emit canonical bstr on sync
+        let legacy_cbor = encode_deterministic_cbor_value(&build_legacy_map(
+            valid_mandate_arr.clone(),
+            valid_att_arr.clone(),
+        ))
+        .unwrap();
+        let decoded: GenerationRecord = from_cbor(&legacy_cbor).unwrap();
+        assert_eq!(decoded, expected);
+
+        let lan_dir = temp_test_dir("legacy_lan");
+        let local_dir = temp_test_dir("legacy_local");
+        let lan_store = GenerationStore::open(&lan_dir).unwrap();
+        let local_store = GenerationStore::open(&local_dir).unwrap();
+        let lan_rec_path = lan_store.record_path(&expected.envelope_sha256);
+        fs::create_dir_all(lan_rec_path.parent().unwrap()).unwrap();
+        fs::write(&lan_rec_path, &legacy_cbor).unwrap();
+
+        let sync_rep = local_store
+            .sync_from_lan_dir(&lan_dir, ts + Duration::minutes(5))
+            .unwrap();
+        assert_eq!(sync_rep.pulled_from_lan, 1);
+        let synced_raw = fs::read(local_store.record_path(&expected.envelope_sha256)).unwrap();
+        if let CborValue::Map(entries) = decode_cbor_value(&synced_raw).unwrap() {
+            for field in ["mandate_cose", "attestation_cose", "print_cose"] {
+                let val = entries
+                    .iter()
+                    .find_map(|(k, v)| matches!(k, CborValue::Text(s) if s == field).then_some(v))
+                    .unwrap();
+                assert!(
+                    matches!(val, CborValue::Bytes(_)),
+                    "re-persisted field {field} must be canonical bstr"
+                );
+            }
+        } else {
+            panic!("expected CBOR map");
+        }
+        let _ = fs::remove_dir_all(&lan_dir);
+        let _ = fs::remove_dir_all(&local_dir);
+
+        // 2. Out-of-range element 256 fails cleanly
+        let over_255_cbor = encode_deterministic_cbor_value(&build_legacy_map(
+            vec![CborValue::Integer(Integer::from(256u16))],
+            valid_att_arr.clone(),
+        ))
+        .unwrap();
+        assert!(from_cbor::<GenerationRecord>(&over_255_cbor).is_err());
+
+        // 3. Negative element -1 fails cleanly
+        let neg_cbor = encode_deterministic_cbor_value(&build_legacy_map(
+            valid_mandate_arr,
+            vec![CborValue::Integer(Integer::from(-1i8))],
+        ))
+        .unwrap();
+        assert!(from_cbor::<GenerationRecord>(&neg_cbor).is_err());
+    }
+
+    #[test]
+    fn generation_record_json_round_trip_uses_lowercase_hex_strings() {
+        let ts = Utc.with_ymd_and_hms(2026, 10, 14, 13, 0, 0).unwrap();
+        let rec = make_record("org_json", &[0xde, 0xad, 0xbe, 0xef], ts);
+
+        let json_val = serde_json::to_value(&rec).unwrap();
+        assert_eq!(
+            json_val["envelope_sha256"].as_str().unwrap(),
+            hex::encode(rec.envelope_sha256)
+        );
+        assert_eq!(json_val["mandate_cose"].as_str().unwrap(), "d20102");
+        assert_eq!(json_val["attestation_cose"].as_str().unwrap(), "deadbeef");
+        assert_eq!(json_val["print_cose"].as_str().unwrap(), "d20304");
+
+        let json_str = serde_json::to_string_pretty(&rec).unwrap();
+        let round_tripped: GenerationRecord = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(round_tripped, rec);
+    }
+
+    #[test]
+    fn trust_floor_store_advances_rejects_rollback_and_fails_closed_on_corruption() {
+        let dir = temp_test_dir("trust_floor");
+        let floor_store = TrustFloorStore::open(&dir).unwrap();
+        assert_eq!(floor_store.read_floor().unwrap(), None);
+
+        let t1 = Utc.with_ymd_and_hms(2026, 10, 14, 12, 0, 0).unwrap();
+        let t2 = t1 + Duration::days(7);
+
+        let tb_v1 = TrustBundlePayload {
+            version: "2026-10-14".into(),
+            sequence: 1,
+            issued_at: t1,
+            organizations: Vec::new(),
+            revoked_kids: BTreeMap::new(),
+            revoked_mandate_ids: BTreeMap::new(),
+        };
+        let tb_v2 = TrustBundlePayload {
+            version: "2026-10-21".into(),
+            sequence: 2,
+            issued_at: t2,
+            organizations: Vec::new(),
+            revoked_kids: BTreeMap::new(),
+            revoked_mandate_ids: BTreeMap::new(),
+        };
+
+        // Initial check_against_floor passes with no file yet; check_and_advance persists v1
+        floor_store.check_against_floor(&tb_v1).unwrap();
+        assert_eq!(floor_store.read_floor().unwrap(), None);
+
+        let f1 = floor_store
+            .check_and_advance(&tb_v1, t1 + Duration::hours(1))
+            .unwrap();
+        assert_eq!(f1.max_sequence, 1);
+        assert_eq!(f1.max_issued_at, t1);
+        assert_eq!(f1.last_version, "2026-10-14");
+        assert_eq!(floor_store.read_floor().unwrap(), Some(f1.clone()));
+
+        // Same bundle (bundle == floor) passes without advancing updated_at
+        let f1_same = floor_store
+            .check_and_advance(&tb_v1, t1 + Duration::days(400))
+            .unwrap();
+        assert_eq!(f1_same, f1);
+
+        // Advance to v2
+        let f2 = floor_store
+            .check_and_advance(&tb_v2, t2 + Duration::hours(2))
+            .unwrap();
+        assert_eq!(f2.max_sequence, 2);
+        assert_eq!(f2.max_issued_at, t2);
+        assert_eq!(f2.last_version, "2026-10-21");
+
+        // Rollback on sequence+issued_at rejected
+        assert!(matches!(
+            floor_store.check_against_floor(&tb_v1).unwrap_err(),
+            AcapError::TrustBundleRollbackRejected {
+                bundle_seq: 1,
+                floor_seq: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            floor_store
+                .check_and_advance(&tb_v1, t2 + Duration::hours(3))
+                .unwrap_err(),
+            AcapError::TrustBundleRollbackRejected {
+                bundle_seq: 1,
+                floor_seq: 2,
+                ..
+            }
+        ));
+
+        // Rollback on issued_at alone (even with higher sequence) rejected
+        let tb_time_rollback = TrustBundlePayload {
+            sequence: 3,
+            issued_at: t1,
+            ..tb_v2.clone()
+        };
+        assert!(matches!(
+            floor_store.check_against_floor(&tb_time_rollback).unwrap_err(),
+            AcapError::TrustBundleRollbackRejected {
+                bundle_seq: 3,
+                floor_seq: 2,
+                ..
+            }
+        ));
+
+        // Rollback on sequence alone (even with newer issued_at) rejected
+        let tb_seq_rollback = TrustBundlePayload {
+            sequence: 1,
+            issued_at: t2 + Duration::days(1),
+            ..tb_v2
+        };
+        assert!(matches!(
+            floor_store.check_against_floor(&tb_seq_rollback).unwrap_err(),
+            AcapError::TrustBundleRollbackRejected {
+                bundle_seq: 1,
+                floor_seq: 2,
+                ..
+            }
+        ));
+
+        // Corrupted trust_floor.json fails closed with AcapError::Store
+        fs::write(floor_store.floor_path(), b"{corrupted json").unwrap();
+        assert!(matches!(
+            floor_store.read_floor().unwrap_err(),
+            AcapError::Store(_)
+        ));
+        assert!(matches!(
+            floor_store.check_against_floor(&tb_v1).unwrap_err(),
+            AcapError::Store(_)
         ));
 
         let _ = fs::remove_dir_all(&dir);

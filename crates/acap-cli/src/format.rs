@@ -152,6 +152,7 @@ pub fn format_verification_report(result: &VerificationResult) -> String {
     let td = &result.trust_data;
     out.push_str("\n[Trust Data]\n");
     out.push_str(&format!("  Bundle Version    : {}\n", td.version));
+    out.push_str(&format!("  Bundle Sequence   : {}\n", td.sequence));
     out.push_str(&format!("  Issued At         : {}\n", fmt_utc(td.issued_at)));
     out.push_str(&format!(
         "  Age               : {} day(s) (stale={}, tier={})\n",

@@ -121,6 +121,84 @@ pub mod serde_opt_bytes32_hex {
     }
 }
 
+/// Serde helpers for `Vec<u8>` fields that serialize as lowercase hex strings in human-readable
+/// formats (JSON) and as canonical RFC 8949 Major Type 2 byte strings (`bstr`) in binary formats
+/// (CBOR), while still accepting legacy `0..=255` integer sequences on decode.
+pub mod serde_vec_bytes_hex {
+    use std::fmt;
+
+    use serde::de::{Error as DeError, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&hex::encode(bytes))
+        } else {
+            serializer.serialize_bytes(bytes)
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct VecBytesHexVisitor;
+
+        impl<'de> Visitor<'de> for VecBytesHexVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a CBOR byte string, a hex string, or a sequence of 0..=255 integers")
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+            where
+                E: DeError,
+            {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
+            where
+                E: DeError,
+            {
+                Ok(v)
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: DeError,
+            {
+                hex::decode(v).map_err(E::custom)
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: DeError,
+            {
+                self.visit_str(&v)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let cap = seq.size_hint().unwrap_or(0).min(4096);
+                let mut out = Vec::with_capacity(cap);
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    out.push(byte);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(VecBytesHexVisitor)
+    }
+}
+
 /// Organization entry registered in a distributor-signed `TrustBundle` (v1.0 §4.1 & v1.3 §3.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrganizationRecord {
@@ -149,10 +227,13 @@ impl OrganizationRecord {
     }
 }
 
-/// Payload of a distributor-signed `.acap-tb` Trust Bundle (v1.0 §4.2, §4.4, v1.3 §3.1).
+/// Payload of a distributor-signed `.acap-tb` Trust Bundle (v1.0 §4.2, §4.4, v1.3 §3.1, v1.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustBundlePayload {
     pub version: String,
+    /// Monotonic release sequence number (`0` default for legacy `.acap-tb` compatibility; `>= 1` on newly issued bundles).
+    #[serde(default)]
+    pub sequence: u64,
     pub issued_at: DateTime<Utc>,
     pub organizations: Vec<OrganizationRecord>,
     /// Revoked author key identifiers mapped to effective UTC revocation timestamp (non-retroactive).
@@ -342,8 +423,11 @@ pub struct GenerationRecord {
     pub envelope_sha256: [u8; 32],
     pub org_id: String,
     pub recorded_at: DateTime<Utc>,
+    #[serde(with = "serde_vec_bytes_hex")]
     pub mandate_cose: Vec<u8>,
+    #[serde(with = "serde_vec_bytes_hex")]
     pub attestation_cose: Vec<u8>,
+    #[serde(with = "serde_vec_bytes_hex")]
     pub print_cose: Vec<u8>,
 }
 
@@ -467,6 +551,8 @@ pub enum StalenessTier {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustDataReport {
     pub version: String,
+    #[serde(default)]
+    pub sequence: u64,
     pub issued_at: DateTime<Utc>,
     pub age_days: i64,
     pub stale: bool,
