@@ -15,10 +15,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{Duration, SecondsFormat, Utc};
 use image::codecs::jpeg::JpegEncoder;
-use image::{GrayImage, Luma};
+use image::codecs::png::PngEncoder;
+use image::{ExtendedColorType, GrayImage, ImageEncoder, Luma, Rgb, RgbImage};
 use serde_json::json;
 
-use acap_core::{EnvelopeBundle, TrustFloor, VerificationResult, VerificationStatus};
+use acap_core::crypto::from_cbor;
+use acap_core::{
+    create_sample_invoice_pdf_with_agt_qr, CompanyContacts, CompanyLogo, CompanyProfile,
+    DefaultQrStyle, DocumentTemplate, EnvelopeBundle, FieldType, GenerationRecord,
+    GenerationStore, LicenseMode, PageDimensionsMm, PageSelection, QrAnchor, QrCaptionMode,
+    QrPlacement, QrVisualStyle, SdkLicensePayload, TemplateFieldDef, TrustFloor,
+    VerificationResult, VerificationStatus, COMPANY_PROFILE_SCHEMA_VERSION,
+    DOCUMENT_TEMPLATE_SCHEMA_VERSION,
+};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1227,4 +1236,1083 @@ fn cli_trust_bundle_sequence_and_persistent_anti_rollback() {
     assert_eq!(rollback_verify_state.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&rollback_verify_state.stderr)
         .contains("trust bundle rollback rejected"));
+}
+
+/// Creates a crisp 64x64 RGB PNG company emblem suitable for Level-H QR center embedding.
+fn create_test_logo_png(path: &Path) -> Vec<u8> {
+    let mut img = RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]));
+    for y in 10..54 {
+        for x in 10..54 {
+            let color = if (22..42).contains(&x) && (22..42).contains(&y) {
+                Rgb([210, 48, 32])
+            } else {
+                Rgb([12, 72, 132])
+            };
+            img.put_pixel(x, y, color);
+        }
+    }
+    let mut png_bytes = Vec::new();
+    PngEncoder::new(&mut png_bytes)
+        .write_image(img.as_raw(), 64, 64, ExtendedColorType::Rgb8)
+        .expect("encode test logo PNG");
+    fs::write(path, &png_bytes).expect("write test logo PNG");
+    png_bytes
+}
+
+/// Asserts that `key` inside a deterministic CBOR map is encoded as Major Type 2 (`bstr`),
+/// NOT as Major Type 4 (`array` of integers).
+fn assert_cbor_map_field_is_bstr(cbor_bytes: &[u8], key: &str) {
+    assert!(key.len() < 24, "test helper expects short CBOR text key");
+    let mut needle = Vec::with_capacity(1 + key.len());
+    needle.push(0x60 | (key.len() as u8));
+    needle.extend_from_slice(key.as_bytes());
+    let pos = cbor_bytes
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .unwrap_or_else(|| panic!("CBOR map missing expected text key '{key}'"));
+    let val_initial_byte = cbor_bytes[pos + needle.len()];
+    let major_type = val_initial_byte >> 5;
+    assert_eq!(
+        major_type, 2,
+        "expected CBOR Major Type 2 (bstr) for field '{key}', got major type {major_type} (0x{val_initial_byte:02x})"
+    );
+}
+
+#[test]
+fn cli_v16_license_profile_template_agt_coexistence_and_compact_logo_qr() {
+    let tmp = TempDir::new("v16_full");
+    let root = tmp.path();
+
+    let hangalo_dir = root.join("hangalo");
+    let rogue_dir = root.join("rogue");
+    let org_dir = root.join("org");
+    let author_dir = root.join("author");
+    let store_dir = root.join("lan_store");
+
+    // 1. Provision distributor, rogue distributor, org, author, TrustBundle, and mandate
+    assert_ok(
+        &run_acap(&["distributor", "keygen", "--out-dir", &p(&hangalo_dir)]),
+        "hangalo keygen",
+    );
+    assert_ok(
+        &run_acap(&["distributor", "keygen", "--out-dir", &p(&rogue_dir)]),
+        "rogue keygen",
+    );
+    let org_id = "ao540";
+    let kid = "ao540:u1:26";
+    assert_ok(
+        &run_acap(&["org", "keygen", "--org-id", org_id, "--out-dir", &p(&org_dir)]),
+        "org keygen",
+    );
+    assert_ok(
+        &run_acap(&[
+            "org",
+            "author-keygen",
+            "--kid",
+            kid,
+            "--out-dir",
+            &p(&author_dir),
+        ]),
+        "author keygen",
+    );
+
+    let hangalo_sec = hangalo_dir.join("hangalo.sec");
+    let hangalo_pub = hangalo_dir.join("hangalo.pub");
+    let rogue_pub = rogue_dir.join("hangalo.pub");
+    let org_sec = org_dir.join("org.sec");
+    let org_pub_hex = fs::read_to_string(org_dir.join("org.pub"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let author_sec = author_dir.join("author.sec");
+    let author_pub_hex = fs::read_to_string(author_dir.join("author.pub"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let registry_path = root.join("registry.json");
+    fs::write(
+        &registry_path,
+        serde_json::to_vec_pretty(&json!({
+            "version": "2026.11.27-v16",
+            "sequence": 1,
+            "organizations": [{
+                "org_id": org_id,
+                "org_name": "Hangalo Lda",
+                "tax_id": "5412093001",
+                "org_root_pubkey_hex": org_pub_hex,
+                "pre_registered_author_keys": { kid: author_pub_hex }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bundle_path = root.join("trust.acap-tb");
+    assert_ok(
+        &run_acap(&[
+            "distributor",
+            "build-bundle",
+            "--distributor-key",
+            &p(&hangalo_sec),
+            "--orgs-config",
+            &p(&registry_path),
+            "--out",
+            &p(&bundle_path),
+        ]),
+        "build bundle",
+    );
+
+    let mandate_path = root.join("mnd_v16.acap-mnd");
+    assert_ok(
+        &run_acap(&[
+            "org",
+            "issue-mandate",
+            "--org-key",
+            &p(&org_sec),
+            "--mandate-id",
+            "mnd01",
+            "--org-id",
+            org_id,
+            "--author-id",
+            "u1",
+            "--author-kid",
+            kid,
+            "--role",
+            "Dir Fin",
+            "--scope",
+            "faturacao",
+            "--valid-days",
+            "15",
+            "--out",
+            &p(&mandate_path),
+        ]),
+        "issue mandate",
+    );
+
+    // 2. Distributor commercial SDK license issuance & inspection (enterprise + oem-partner)
+    let ent_license = root.join("ent.license.acap");
+    let issue_stdout = assert_ok(
+        &run_acap(&[
+            "distributor",
+            "issue-license",
+            "--distributor-key",
+            &p(&hangalo_sec),
+            "--license-id",
+            "lic_ao_2026_001",
+            "--licensee-name",
+            "Hangalo Lda",
+            "--mode",
+            "enterprise",
+            "--allow-org",
+            org_id,
+            "--valid-days",
+            "365",
+            "--tier",
+            "enterprise",
+            "--max-monthly",
+            "50000",
+            "--out",
+            &p(&ent_license),
+        ]),
+        "issue enterprise license",
+    );
+    let hangalo_sec_hex = fs::read_to_string(&hangalo_sec).unwrap().trim().to_string();
+    assert!(!issue_stdout.contains(&hangalo_sec_hex), "secret key leaked!");
+    assert!(issue_stdout.contains("lic_ao_2026_001"));
+
+    // Enterprise mode MUST reject wildcard '*'
+    let bad_ent_out = run_acap(&[
+        "distributor",
+        "issue-license",
+        "--distributor-key",
+        &p(&hangalo_sec),
+        "--license-id",
+        "lic_bad",
+        "--licensee-name",
+        "Bad Enterprise",
+        "--mode",
+        "enterprise",
+        "--allow-org",
+        "*",
+        "--out",
+        &p(&root.join("bad.acap")),
+    ]);
+    assert!(!bad_ent_out.status.success());
+
+    // OEM partner mode allows wildcard '*'
+    let oem_license = root.join("oem.license.acap");
+    assert_ok(
+        &run_acap(&[
+            "distributor",
+            "issue-license",
+            "--distributor-key",
+            &p(&hangalo_sec),
+            "--license-id",
+            "lic_oem_ds_01",
+            "--licensee-name",
+            "DS Angola ISV",
+            "--mode",
+            "oem-partner",
+            "--allow-org",
+            "*",
+            "--tier",
+            "oem_isv",
+            "--feature",
+            "pdf_sign",
+            "--feature",
+            "service_mandates",
+            "--out",
+            &p(&oem_license),
+        ]),
+        "issue oem-partner license",
+    );
+
+    // Foreign-org license for negative sign test
+    let foreign_license = root.join("foreign.license.acap");
+    assert_ok(
+        &run_acap(&[
+            "distributor",
+            "issue-license",
+            "--distributor-key",
+            &p(&hangalo_sec),
+            "--license-id",
+            "lic_foreign_999",
+            "--licensee-name",
+            "Outra Empresa SA",
+            "--mode",
+            "enterprise",
+            "--allow-org",
+            "org_other_999",
+            "--out",
+            &p(&foreign_license),
+        ]),
+        "issue foreign license",
+    );
+
+    // Inspect license: unverified human, verified human, verified JSON, and wrong pubkey rejection
+    let insp_unverified = assert_ok(
+        &run_acap(&["distributor", "inspect-license", &p(&ent_license)]),
+        "inspect-license unverified",
+    );
+    assert!(insp_unverified.contains("UNVERIFIED"));
+    assert!(insp_unverified.contains("lic_ao_2026_001"));
+    assert!(insp_unverified.contains("50000"));
+
+    let insp_verified = assert_ok(
+        &run_acap(&[
+            "distributor",
+            "inspect-license",
+            &p(&ent_license),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+        ]),
+        "inspect-license verified",
+    );
+    assert!(insp_verified.contains("VERIFIED (Ed25519 signature valid)"));
+    assert!(insp_verified.contains("Signature       : VERIFIED"));
+
+    let insp_json_str = assert_ok(
+        &run_acap(&[
+            "distributor",
+            "inspect-license",
+            &p(&ent_license),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+            "--json",
+        ]),
+        "inspect-license json",
+    );
+    let insp_val: serde_json::Value = serde_json::from_str(&insp_json_str).unwrap();
+    assert_eq!(insp_val["signature_verified"], json!(true));
+    assert_eq!(insp_val["distributor_kid"], json!("hangalo-root"));
+    let parsed_lic: SdkLicensePayload = serde_json::from_str(&insp_json_str).unwrap();
+    assert_eq!(parsed_lic.license_id, "lic_ao_2026_001");
+    assert_eq!(parsed_lic.license_mode, LicenseMode::Enterprise);
+    assert_eq!(parsed_lic.max_monthly_signatures, Some(50_000));
+    assert!(parsed_lic.has_feature("pdf_sign"));
+    assert!(parsed_lic.has_feature("custom_qr_logo"));
+
+    let oem_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_acap(&[
+            "distributor",
+            "inspect-license",
+            &p(&oem_license),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+            "--json",
+        ]),
+        "inspect oem json",
+    ))
+    .unwrap();
+    assert_eq!(oem_json["license_mode"], json!("oem_partner"));
+    assert_eq!(oem_json["allowed_org_ids"], json!(["*"]));
+    assert_eq!(oem_json["tier"], json!("oem_isv"));
+
+    let wrong_pub_res = run_acap(&[
+        "distributor",
+        "inspect-license",
+        &p(&ent_license),
+        "--distributor-pubkey",
+        &p(&rogue_pub),
+    ]);
+    assert!(!wrong_pub_res.status.success());
+
+    // 3. Create realistic AGT invoice PDF, logo PNG, CompanyProfile JSON, and DocumentTemplates
+    let agt_url = "https://portaldocontribuinte.minfin.gov.ao/validar-fatura?f=FT2026-00142";
+    let agt_invoice_pdf = root.join("fatura_agt.pdf");
+    let agt_pdf_bytes = create_sample_invoice_pdf_with_agt_qr(
+        "FATURA FT 2026/00142",
+        &["NIF: 5412093001", "Total: 500000.00 AOA"],
+        agt_url,
+    )
+    .expect("create AGT invoice PDF");
+    fs::write(&agt_invoice_pdf, &agt_pdf_bytes).unwrap();
+
+    let logo_path = root.join("company_logo.png");
+    let raw_logo_png = create_test_logo_png(&logo_path);
+    let company_logo = CompanyLogo::from_raw_image(&raw_logo_png, 0.14).unwrap();
+
+    let profile = CompanyProfile {
+        schema_version: COMPANY_PROFILE_SCHEMA_VERSION.to_string(),
+        org_id: org_id.to_string(),
+        updated_at: Utc::now(),
+        trade_name: Some("Hangalo Cloud Empresarial".to_string()),
+        branch_name: Some("Agencia Talatona".to_string()),
+        contacts: CompanyContacts {
+            email: Some("faturacao@hangalo.ao".to_string()),
+            phone: Some("+244 923 000 000".to_string()),
+            website: Some("https://hangalo.ao".to_string()),
+            address: Some("Luanda, Angola".to_string()),
+        },
+        center_logo: Some(company_logo.clone()),
+        default_qr_style: DefaultQrStyle {
+            caption_mode: QrCaptionMode::CompactCode,
+            use_company_logo: true,
+            logo_area_ratio: 0.14,
+            default_size_mm: 24.0,
+        },
+    };
+    let profile_path = root.join("company_profile.json");
+    fs::write(&profile_path, serde_json::to_vec_pretty(&profile).unwrap()).unwrap();
+
+    let template = DocumentTemplate {
+        schema_version: DOCUMENT_TEMPLATE_SCHEMA_VERSION.to_string(),
+        template_id: "tpl_fatura_ao".to_string(),
+        org_id: org_id.to_string(),
+        name: "Fatura AGT Angola".to_string(),
+        description: Some("Fatura fiscal certificada com QR AGT no topo direito".to_string()),
+        updated_at: Utc::now(),
+        include_visible_qr: true,
+        detect_agt_qr: true,
+        critical_fields: vec![
+            TemplateFieldDef {
+                key: "f".to_string(),
+                label: "Fatura".to_string(),
+                field_type: FieldType::Text,
+                currency_code: None,
+                required: true,
+                max_length: Some(12),
+                default_value: None,
+                options: None,
+            },
+            TemplateFieldDef {
+                key: "v".to_string(),
+                label: "Total".to_string(),
+                field_type: FieldType::Currency,
+                currency_code: Some("AOA".to_string()),
+                required: true,
+                max_length: Some(18),
+                default_value: None,
+                options: None,
+            },
+        ],
+        reference_page_mm: Some(PageDimensionsMm {
+            width_mm: 210.0,
+            height_mm: 297.0,
+        }),
+        qr_placement: QrPlacement {
+            page_selection: PageSelection::First,
+            anchor: QrAnchor::TopCenter,
+            x_mm: None,
+            y_mm: None,
+            size_mm: 30.0,
+        },
+        qr_visual_style: QrVisualStyle {
+            caption_mode: QrCaptionMode::CompactCode,
+            use_company_logo: true,
+            logo_area_ratio: 0.14,
+            border: false,
+        },
+    };
+    let tpl_path = root.join("tpl_fatura_ao.acap-tpl");
+    fs::write(&tpl_path, serde_json::to_vec_pretty(&template).unwrap()).unwrap();
+
+    // 4. `acap template detect-qrs` & `acap template validate`
+    let detect_human = assert_ok(
+        &run_acap(&["template", "detect-qrs", &p(&agt_invoice_pdf), "--page", "1"]),
+        "template detect-qrs human",
+    );
+    assert!(detect_human.contains("AGT Fiscal QR  : FOUND"));
+    assert!(detect_human.contains(agt_url));
+    assert!(detect_human.contains("bbox_mm="));
+
+    let detect_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_acap(&[
+            "template",
+            "detect-qrs",
+            &p(&agt_invoice_pdf),
+            "--page",
+            "1",
+            "--json",
+        ]),
+        "template detect-qrs json",
+    ))
+    .unwrap();
+    assert_eq!(detect_json["count"], json!(1));
+    assert_eq!(detect_json["agt_qr_found"], json!(true));
+    assert_eq!(detect_json["agt_portal_url"], json!(agt_url));
+    assert_eq!(detect_json["detected_qrs"][0]["is_agt_candidate"], json!(true));
+    assert_eq!(detect_json["detected_qrs"][0]["is_acap"], json!(false));
+
+    let val_human = assert_ok(
+        &run_acap(&[
+            "template",
+            "validate",
+            &p(&tpl_path),
+            "--logo",
+            &p(&logo_path),
+        ]),
+        "template validate human",
+    );
+    assert!(val_human.contains("Document Template Validation: PASS"));
+    assert!(val_human.contains("Module Size"));
+    assert!(val_human.contains("300 DPI Sim"));
+    assert!(val_human.contains("Pre-Flight: PASS"));
+
+    let val_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_acap(&[
+            "template",
+            "validate",
+            &p(&tpl_path),
+            "--logo",
+            &p(&logo_path),
+            "--json",
+        ]),
+        "template validate json",
+    ))
+    .unwrap();
+    assert_eq!(val_json["valid"], json!(true));
+    assert!(val_json["worst_case_cbor_bytes"].as_u64().unwrap() <= 256);
+    assert_eq!(val_json["optical_readability"]["passed"], json!(true));
+    assert_eq!(
+        val_json["optical_readability"]["decoded_roundtrip_ok"],
+        json!(true)
+    );
+
+    // Invalid over-budget (> 256 B) template must exit 1 with structured JSON error
+    let mut overbudget_tpl = template.clone();
+    overbudget_tpl.template_id = "tpl_overbudget".to_string();
+    overbudget_tpl.critical_fields.push(TemplateFieldDef {
+        key: "observacoes_longas".to_string(),
+        label: "Observacoes".to_string(),
+        field_type: FieldType::Text,
+        currency_code: None,
+        required: false,
+        max_length: Some(250),
+        default_value: None,
+        options: None,
+    });
+    let overbudget_path = root.join("overbudget.acap-tpl");
+    fs::write(
+        &overbudget_path,
+        serde_json::to_vec_pretty(&overbudget_tpl).unwrap(),
+    )
+    .unwrap();
+    let over_out = run_acap(&["template", "validate", &p(&overbudget_path), "--json"]);
+    assert_eq!(over_out.status.code(), Some(1));
+    let over_json: serde_json::Value = serde_json::from_slice(&over_out.stdout).unwrap();
+    assert_eq!(over_json["valid"], json!(false));
+    assert!(over_json["worst_case_cbor_bytes"].as_u64().unwrap() > 256);
+    assert!(over_json["error"].as_str().is_some());
+
+    // Invalid tiny-QR template must fail Pre-Flight
+    let mut tiny_tpl = template.clone();
+    tiny_tpl.template_id = "tpl_tiny_qr".to_string();
+    tiny_tpl.qr_placement.size_mm = 10.0;
+    let tiny_path = root.join("tiny.acap-tpl");
+    fs::write(&tiny_path, serde_json::to_vec_pretty(&tiny_tpl).unwrap()).unwrap();
+    let tiny_out = run_acap(&["template", "validate", &p(&tiny_path)]);
+    assert_eq!(tiny_out.status.code(), Some(1));
+
+    // 5. `acap sign` with `--license`, `--profile`, `--template`, `--detect-agt-qr`, `--record-out`
+    // Negative: `--license` without `--distributor-pubkey` rejected
+    let no_pub_sign = run_acap(&[
+        "sign",
+        &p(&agt_invoice_pdf),
+        "--author-key",
+        &p(&author_sec),
+        "--mandate",
+        &p(&mandate_path),
+        "--trust-bundle",
+        &p(&bundle_path),
+        "--license",
+        &p(&ent_license),
+        "--out",
+        &p(&root.join("blocked_no_pub.pdf")),
+    ]);
+    assert!(!no_pub_sign.status.success());
+
+    // Negative: unauthorized org license rejected
+    let foreign_sign = run_acap(&[
+        "sign",
+        &p(&agt_invoice_pdf),
+        "--author-key",
+        &p(&author_sec),
+        "--mandate",
+        &p(&mandate_path),
+        "--trust-bundle",
+        &p(&bundle_path),
+        "--distributor-pubkey",
+        &p(&hangalo_pub),
+        "--license",
+        &p(&foreign_license),
+        "--out",
+        &p(&root.join("blocked_foreign.pdf")),
+    ]);
+    assert!(!foreign_sign.status.success());
+
+    // Negative: missing required template field rejected
+    let missing_field_sign = run_acap(&[
+        "sign",
+        &p(&agt_invoice_pdf),
+        "--author-key",
+        &p(&author_sec),
+        "--mandate",
+        &p(&mandate_path),
+        "--trust-bundle",
+        &p(&bundle_path),
+        "--distributor-pubkey",
+        &p(&hangalo_pub),
+        "--license",
+        &p(&ent_license),
+        "--template",
+        &p(&tpl_path),
+        "--field",
+        "f=FT26-142",
+        "--out",
+        &p(&root.join("blocked_missing_field.pdf")),
+    ]);
+    assert!(!missing_field_sign.status.success());
+
+    // Positive: full v1.6 sign with enterprise license, profile, template, detect-agt-qr, and record-out
+    let signed_pdf = root.join("fatura_agt.signed.pdf");
+    let record_out_path = root.join("fatura_agt.record.cbor");
+    let sign_stdout = assert_ok(
+        &run_acap(&[
+            "sign",
+            &p(&agt_invoice_pdf),
+            "--author-key",
+            &p(&author_sec),
+            "--mandate",
+            &p(&mandate_path),
+            "--trust-bundle",
+            &p(&bundle_path),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+            "--license",
+            &p(&ent_license),
+            "--profile",
+            &p(&profile_path),
+            "--template",
+            &p(&tpl_path),
+            "--detect-agt-qr",
+            "--field",
+            "f=FT26-142",
+            "--field",
+            "v=500000",
+            "--record-out",
+            &p(&record_out_path),
+            "--store",
+            &p(&store_dir),
+            "--out",
+            &p(&signed_pdf),
+        ]),
+        "sign v1.6 invoice",
+    );
+    assert!(sign_stdout.contains("SDK License     : verified"));
+    assert!(sign_stdout.contains("Record CBOR     :"));
+    assert!(signed_pdf.exists());
+    assert!(record_out_path.exists());
+
+    // Verify `--record-out` contains canonical CBOR with Major Type 2 `bstr` for all COSE blobs
+    let record_cbor_bytes = fs::read(&record_out_path).unwrap();
+    assert_cbor_map_field_is_bstr(&record_cbor_bytes, "envelope_sha256");
+    assert_cbor_map_field_is_bstr(&record_cbor_bytes, "mandate_cose");
+    assert_cbor_map_field_is_bstr(&record_cbor_bytes, "attestation_cose");
+    assert_cbor_map_field_is_bstr(&record_cbor_bytes, "print_cose");
+    let decoded_record: GenerationRecord =
+        from_cbor(&record_cbor_bytes).expect("decode canonical GenerationRecord CBOR");
+    assert_eq!(decoded_record.org_id, org_id);
+
+    // Inspect signed PDF -> verify template currency canonicalization, company_profile (no png_base64!), and AGT URL
+    let inspected: EnvelopeBundle = serde_json::from_str(&assert_ok(
+        &run_acap(&["inspect", &p(&signed_pdf), "--json"]),
+        "inspect signed invoice",
+    ))
+    .unwrap();
+    assert_eq!(
+        inspected.envelope_sha256,
+        Some(decoded_record.envelope_sha256)
+    );
+    let att = inspected.attestation.expect("attestation present");
+    let cp_claims = att
+        .context_claims
+        .get("company_profile")
+        .expect("company_profile claim present");
+    assert_eq!(cp_claims["trade_name"], json!("Hangalo Cloud Empresarial"));
+    assert_eq!(
+        cp_claims["center_logo_sha256"],
+        json!(company_logo.sha256_hex)
+    );
+    assert!(
+        !serde_json::to_string(cp_claims)
+            .unwrap()
+            .contains("png_base64"),
+        "company_profile context claim must NEVER contain png_base64"
+    );
+    assert_eq!(
+        att.context_claims["fiscal_links"]["agt_portal_url"],
+        json!(agt_url)
+    );
+    let proj = inspected.print_projection.expect("print_projection present");
+    assert_eq!(proj.critical_fields["f"], json!("FT26-142"));
+    assert_eq!(proj.critical_fields["v"], json!("500000.00 AOA"));
+
+    // Also confirm `--template` automatically honors `tpl.detect_agt_qr` even WITHOUT `--detect-agt-qr`
+    let signed_auto_agt = root.join("fatura_auto_agt.signed.pdf");
+    assert_ok(
+        &run_acap(&[
+            "sign",
+            &p(&agt_invoice_pdf),
+            "--author-key",
+            &p(&author_sec),
+            "--mandate",
+            &p(&mandate_path),
+            "--trust-bundle",
+            &p(&bundle_path),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+            "--license",
+            &p(&oem_license),
+            "--template",
+            &p(&tpl_path),
+            "--field",
+            "f=FT26-143",
+            "--field",
+            "v=1250.5",
+            "--out",
+            &p(&signed_auto_agt),
+        ]),
+        "sign with oem-partner wildcard license and template auto detect_agt_qr",
+    );
+    let auto_inspected: EnvelopeBundle = serde_json::from_str(&assert_ok(
+        &run_acap(&["inspect", &p(&signed_auto_agt), "--json"]),
+        "inspect auto-agt invoice",
+    ))
+    .unwrap();
+    assert_eq!(
+        auto_inspected.attestation.unwrap().context_claims["fiscal_links"]["agt_portal_url"],
+        json!(agt_url)
+    );
+    assert_eq!(
+        auto_inspected.print_projection.unwrap().critical_fields["v"],
+        json!("1250.50 AOA")
+    );
+
+    // 6. `acap export-print` with v1.6 custom QR, center logo, and AGT collision protection
+    // Collision on top-right MUST be rejected by default (`prevent_qr_collision = true`)
+    let top_right_collision = run_acap(&[
+        "export-print",
+        &p(&signed_pdf),
+        "--qr-out",
+        &p(&root.join("collide.qr.png")),
+        "--stamp-pdf",
+        &p(&root.join("collide.print.pdf")),
+        "--caption-mode",
+        "compact",
+        "--anchor",
+        "top-right",
+        "--size-mm",
+        "27",
+        "--logo",
+        &p(&logo_path),
+    ]);
+    assert!(
+        !top_right_collision.status.success(),
+        "top-right stamp over AGT QR unexpectedly succeeded"
+    );
+    let collision_stderr = String::from_utf8_lossy(&top_right_collision.stderr).to_lowercase();
+    assert!(
+        collision_stderr.contains("collision") || collision_stderr.contains("existing qr"),
+        "expected collision error message, got: {collision_stderr}"
+    );
+
+    // Explicit `--allow-qr-collision` allows overriding collision guard
+    assert_ok(
+        &run_acap(&[
+            "export-print",
+            &p(&signed_pdf),
+            "--qr-out",
+            &p(&root.join("override.qr.png")),
+            "--stamp-pdf",
+            &p(&root.join("override.print.pdf")),
+            "--caption-mode",
+            "compact",
+            "--anchor",
+            "top-right",
+            "--size-mm",
+            "27",
+            "--logo",
+            &p(&logo_path),
+            "--allow-qr-collision",
+        ]),
+        "export-print with --allow-qr-collision",
+    );
+
+    // Pre-Flight rejections: tiny `--size-mm 10` and oversized `--logo-ratio 0.25`
+    let tiny_export = run_acap(&[
+        "export-print",
+        &p(&signed_pdf),
+        "--qr-out",
+        &p(&root.join("tiny.qr.png")),
+        "--size-mm",
+        "10",
+    ]);
+    assert!(!tiny_export.status.success());
+
+    let huge_logo_export = run_acap(&[
+        "export-print",
+        &p(&signed_pdf),
+        "--qr-out",
+        &p(&root.join("huge_logo.qr.png")),
+        "--size-mm",
+        "27",
+        "--logo",
+        &p(&logo_path),
+        "--logo-ratio",
+        "0.25",
+    ]);
+    assert!(!huge_logo_export.status.success());
+
+    // Success on `--caption-mode compact --anchor top-center --size-mm 27 --logo ...`!
+    let compact_qr_png = root.join("fatura_agt.compact_logo.qr.png");
+    let compact_print_pdf = root.join("fatura_agt.compact_logo.print.pdf");
+    let export_stdout = assert_ok(
+        &run_acap(&[
+            "export-print",
+            &p(&signed_pdf),
+            "--qr-out",
+            &p(&compact_qr_png),
+            "--stamp-pdf",
+            &p(&compact_print_pdf),
+            "--caption-mode",
+            "compact",
+            "--anchor",
+            "top-center",
+            "--size-mm",
+            "27",
+            "--logo",
+            &p(&logo_path),
+            "--logo-ratio",
+            "0.14",
+        ]),
+        "export-print compact top-center 27mm with logo",
+    );
+    assert!(export_stdout.contains("Module Size"));
+    assert!(export_stdout.contains("300 DPI Sim"));
+    assert!(export_stdout.contains("Pre-Flight: PASS"));
+    assert!(export_stdout.contains("Center Logo"));
+    assert!(compact_qr_png.exists());
+    assert!(compact_print_pdf.exists());
+
+    // Also verify `--size-mm 24` with compact center logo succeeds on a concise V15 invoice
+    let signed_minimal_pdf = root.join("fatura_minimal.signed.pdf");
+    assert_ok(
+        &run_acap(&[
+            "sign",
+            &p(&agt_invoice_pdf),
+            "--author-key",
+            &p(&author_sec),
+            "--mandate",
+            &p(&mandate_path),
+            "--trust-bundle",
+            &p(&bundle_path),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+            "--license",
+            &p(&ent_license),
+            "--detect-agt-qr",
+            "--out",
+            &p(&signed_minimal_pdf),
+        ]),
+        "sign minimal invoice for 24mm compact logo QR",
+    );
+    let qr_24mm_png = root.join("fatura_minimal.24mm.qr.png");
+    let print_24mm_pdf = root.join("fatura_minimal.24mm.print.pdf");
+    let export_24_stdout = assert_ok(
+        &run_acap(&[
+            "export-print",
+            &p(&signed_minimal_pdf),
+            "--qr-out",
+            &p(&qr_24mm_png),
+            "--stamp-pdf",
+            &p(&print_24mm_pdf),
+            "--caption-mode",
+            "compact",
+            "--anchor",
+            "top-center",
+            "--size-mm",
+            "24",
+            "--logo",
+            &p(&logo_path),
+        ]),
+        "export-print compact top-center 24mm with logo",
+    );
+    assert!(export_24_stdout.contains("Pre-Flight: PASS"));
+    let verify_24_res: VerificationResult = serde_json::from_str(&assert_ok(
+        &run_acap(&[
+            "verify",
+            &p(&qr_24mm_png),
+            "--trust-bundle",
+            &p(&bundle_path),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+            "--json",
+        ]),
+        "verify 24mm compact-logo QR",
+    ))
+    .unwrap();
+    assert!(verify_24_res.is_valid);
+
+    // Confirm BOTH QRs (AGT top-right + ACAP top-center) coexist on the stamped PDF!
+    let coex_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_acap(&[
+            "template",
+            "detect-qrs",
+            &p(&compact_print_pdf),
+            "--page",
+            "1",
+            "--json",
+        ]),
+        "detect coexisting QRs on stamped PDF",
+    ))
+    .unwrap();
+    assert_eq!(coex_json["count"], json!(2));
+    assert_eq!(coex_json["agt_qr_found"], json!(true));
+    let detected_arr = coex_json["detected_qrs"].as_array().unwrap();
+    assert!(detected_arr.iter().any(|q| q["is_agt_candidate"] == json!(true)));
+    assert!(detected_arr.iter().any(|q| q["is_acap"] == json!(true)));
+
+    // Custom placement (`--caption-mode qr-only --anchor custom --x-mm 18 --y-mm 240 --page first --border`)
+    assert_ok(
+        &run_acap(&[
+            "export-print",
+            &p(&signed_pdf),
+            "--qr-out",
+            &p(&root.join("custom.qr.png")),
+            "--stamp-pdf",
+            &p(&root.join("custom.print.pdf")),
+            "--caption-mode",
+            "qr-only",
+            "--anchor",
+            "custom",
+            "--x-mm",
+            "18",
+            "--y-mm",
+            "240",
+            "--size-mm",
+            "26",
+            "--page",
+            "first",
+            "--border",
+        ]),
+        "export-print custom xy qr-only with border",
+    );
+
+    // 7. Optical verification of the compact-logo QR PNG & simulated phone photo + digital verify
+    let qr_verify_res: VerificationResult = serde_json::from_str(&assert_ok(
+        &run_acap(&[
+            "verify",
+            &p(&compact_qr_png),
+            "--trust-bundle",
+            &p(&bundle_path),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+            "--local-org",
+            org_id,
+            "--store",
+            &p(&store_dir),
+            "--json",
+        ]),
+        "verify compact-logo QR PNG",
+    ))
+    .unwrap();
+    assert!(qr_verify_res.is_valid);
+    assert_eq!(qr_verify_res.status, VerificationStatus::Valid);
+    assert_eq!(qr_verify_res.source.origin, "printed_scan");
+    assert!(qr_verify_res.source.index_resolved);
+    let verified_proj = qr_verify_res
+        .envelope
+        .as_ref()
+        .and_then(|e| e.print_projection.as_ref())
+        .unwrap();
+    assert_eq!(verified_proj.critical_fields["v"], json!("500000.00 AOA"));
+
+    // Simulated JPEG phone photo of the logo-embedded compact QR also verifies cleanly
+    let compact_photo_jpg = root.join("compact_logo_photo.jpg");
+    create_simulated_jpeg_photo(&compact_qr_png, &compact_photo_jpg);
+    let photo_verify_res: VerificationResult = serde_json::from_str(&assert_ok(
+        &run_acap(&[
+            "verify",
+            &p(&compact_photo_jpg),
+            "--trust-bundle",
+            &p(&bundle_path),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+            "--local-org",
+            org_id,
+            "--store",
+            &p(&store_dir),
+            "--json",
+        ]),
+        "verify compact-logo QR JPEG photo",
+    ))
+    .unwrap();
+    assert!(photo_verify_res.is_valid);
+
+    // Digital human report surfaces v1.6 Trade Name & AGT Fiscal URL
+    let digital_human = assert_ok(
+        &run_acap(&[
+            "verify",
+            &p(&signed_pdf),
+            "--trust-bundle",
+            &p(&bundle_path),
+            "--distributor-pubkey",
+            &p(&hangalo_pub),
+        ]),
+        "verify digital human v1.6 report",
+    );
+    assert!(digital_human.contains("ACAP VERIFICATION RESULT: VALID"));
+    assert!(digital_human.contains("Hangalo Cloud Empresarial"));
+    assert!(digital_human.contains(agt_url));
+}
+
+#[test]
+fn cli_v16_store_sync_workspace_templates_and_profile() {
+    let tmp = TempDir::new("v16_workspace_sync");
+    let root = tmp.path();
+
+    let lan_store_dir = root.join("lan_store");
+    let pc2_store_dir = root.join("pc2_store");
+    let org_id = "org_ao_sync_16";
+
+    let logo_path = root.join("logo.png");
+    let raw_logo = create_test_logo_png(&logo_path);
+    let logo = CompanyLogo::from_raw_image(&raw_logo, 0.14).unwrap();
+
+    let lan_store = GenerationStore::open(&lan_store_dir).unwrap();
+    let profile = CompanyProfile {
+        schema_version: COMPANY_PROFILE_SCHEMA_VERSION.to_string(),
+        org_id: org_id.to_string(),
+        updated_at: Utc::now(),
+        trade_name: Some("Sync Corp Angola".to_string()),
+        branch_name: Some("Sede Luanda".to_string()),
+        contacts: CompanyContacts::default(),
+        center_logo: Some(logo),
+        default_qr_style: DefaultQrStyle::default(),
+    };
+    lan_store.save_company_profile(&profile).unwrap();
+
+    let tpl_lan = DocumentTemplate {
+        schema_version: DOCUMENT_TEMPLATE_SCHEMA_VERSION.to_string(),
+        template_id: "tpl_lan_recibo".to_string(),
+        org_id: org_id.to_string(),
+        name: "Recibo LAN".to_string(),
+        description: None,
+        updated_at: Utc::now(),
+        include_visible_qr: false,
+        detect_agt_qr: false,
+        critical_fields: vec![TemplateFieldDef {
+            key: "recibo".to_string(),
+            label: "Numero".to_string(),
+            field_type: FieldType::Text,
+            currency_code: None,
+            required: true,
+            max_length: Some(24),
+            default_value: None,
+            options: None,
+        }],
+        reference_page_mm: None,
+        qr_placement: QrPlacement::default(),
+        qr_visual_style: QrVisualStyle::default(),
+    };
+    lan_store.save_template(&tpl_lan).unwrap();
+
+    // First sync pulls template + profile from LAN into pc2_store
+    let sync1 = assert_ok(
+        &run_acap(&[
+            "store",
+            "sync",
+            "--local",
+            &p(&pc2_store_dir),
+            "--lan",
+            &p(&lan_store_dir),
+            "--local-org",
+            org_id,
+        ]),
+        "workspace sync pull",
+    );
+    assert!(sync1.contains("Templates Pulled : 1"));
+    assert!(sync1.contains("Templates Pushed : 0"));
+    assert!(sync1.contains("Profile Updated  : true"));
+
+    let pc2_store = GenerationStore::open(&pc2_store_dir).unwrap();
+    assert!(pc2_store.load_template("tpl_lan_recibo").unwrap().is_some());
+    assert_eq!(
+        pc2_store
+            .load_company_profile()
+            .unwrap()
+            .unwrap()
+            .trade_name
+            .as_deref(),
+        Some("Sync Corp Angola")
+    );
+
+    // Save a new local template on pc2 and sync -> pushes 1 template to LAN
+    let mut tpl_local = tpl_lan.clone();
+    tpl_local.template_id = "tpl_pc2_declaracao".to_string();
+    tpl_local.name = "Declaracao PC2".to_string();
+    pc2_store.save_template(&tpl_local).unwrap();
+
+    let sync2 = assert_ok(
+        &run_acap(&[
+            "store",
+            "sync",
+            "--local",
+            &p(&pc2_store_dir),
+            "--lan",
+            &p(&lan_store_dir),
+            "--local-org",
+            org_id,
+        ]),
+        "workspace sync push",
+    );
+    assert!(sync2.contains("Templates Pulled : 0"));
+    assert!(sync2.contains("Templates Pushed : 1"));
+    assert!(sync2.contains("Profile Updated  : false"));
+    assert!(lan_store
+        .load_template("tpl_pc2_declaracao")
+        .unwrap()
+        .is_some());
 }

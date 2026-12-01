@@ -13,6 +13,7 @@ use clap::{Parser, Subcommand};
 use crate::commands::distributor::DistributorArgs;
 use crate::commands::org::OrgArgs;
 use crate::commands::store::StoreArgs;
+use crate::commands::template::TemplateArgs;
 use crate::commands::workstation::{
     DemoPdfArgs, ExportPrintArgs, InspectArgs, SignArgs, VerifyArgs,
 };
@@ -30,7 +31,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Hangalo Tecnologias distributor provisioning (`keygen`, `build-bundle`).
+    /// Hangalo Tecnologias distributor provisioning (`keygen`, `build-bundle`, `issue-license`, `inspect-license`).
     Distributor(DistributorArgs),
 
     /// Client organization root provisioning (`keygen`, `author-keygen`, `issue-mandate`).
@@ -51,8 +52,11 @@ enum Commands {
     /// Inspect ACAP envelope metadata from a signed PDF or QR image without verification.
     Inspect(InspectArgs),
 
-    /// Synchronize the append-only LAN/USB `GenerationStore` (`sync`).
+    /// Synchronize the append-only LAN/USB `GenerationStore`, templates, and company profile (`sync`).
     Store(StoreArgs),
+
+    /// Validate `.acap-tpl` templates and detect pre-existing QR codes on PDF pages (`validate`, `detect-qrs`).
+    Template(TemplateArgs),
 }
 
 fn run() -> Result<ExitCode> {
@@ -84,6 +88,7 @@ fn run() -> Result<ExitCode> {
             commands::store::execute(args)?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Template(args) => commands::template::execute(args),
     }
 }
 
