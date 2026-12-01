@@ -1,18 +1,23 @@
-//! Append-only content-addressed LAN `GenerationStore`, persistent `TrustFloorStore`, and local
-//! `MandateRepository` (v1.3 §3.1, v1.4 §3–4, v1.5 §4 & §6).
+//! Append-only content-addressed LAN `GenerationStore`, pluggable `GenerationStoreBackend`,
+//! persistent `TrustFloorStore`, and local `MandateRepository` (v1.3 §3.1, v1.4 §3–4, v1.5 §4 & §6,
+//! v1.6 §4.3 & §9.3).
 //!
 //! Disk layout of a `GenerationStore`:
 //! ```text
 //! <store_root>/
 //!   ├── sync_state.json
 //!   ├── trust_floor.json
-//!   └── records/
-//!         └── <sha256[0..2]>/
-//!               └── <sha256>.cbor
+//!   ├── records/
+//!   │     └── <sha256[0..2]>/
+//!   │           └── <sha256>.cbor
+//!   ├── templates/
+//!   │     └── <template_id>.acap-tpl
+//!   └── profile/
+//!         └── company_profile.json
 //! ```
 //! All writes use atomic temp-file + rename semantics for lock-free SMB/LAN sharing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,6 +33,7 @@ use crate::error::{AcapError, Result};
 use crate::model::{
     GenerationRecord, MandatePayload, PrintProjectionPayload, TrustBundlePayload,
 };
+use crate::template::{CompanyProfile, DocumentTemplate};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -39,7 +45,8 @@ pub struct SyncState {
     pub record_count: usize,
 }
 
-/// Summary returned by `GenerationStore::sync_from_lan_dir`.
+/// Summary returned by `GenerationStore::sync_from_lan_dir` and
+/// `GenerationStore::sync_workspace_from_lan_dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncReport {
     pub pulled_from_lan: usize,
@@ -47,9 +54,32 @@ pub struct SyncReport {
     pub skipped_invalid: usize,
     pub total_local_records: usize,
     pub synced_at: DateTime<Utc>,
+    #[serde(default)]
+    pub templates_pulled: usize,
+    #[serde(default)]
+    pub templates_pushed: usize,
+    #[serde(default)]
+    pub profile_updated: bool,
 }
 
-/// Result of resolving a printed QR code against the local `GenerationStore` (v1.4 §4.2 4-branch tree).
+/// Pluggable persistence backend for `GenerationRecord` CBOR blobs (v1.6 §4.3).
+///
+/// Enables ERPs and clustered server deployments to back the ACAP generation index with
+/// PostgreSQL, MySQL, SQL Server, Oracle, or S3/MinIO while preserving identical `SHA-256`
+/// tamper detection and 4-branch QR verification resolution.
+pub trait GenerationStoreBackend: Send + Sync {
+    /// Persists canonical deterministic CBOR bytes for `envelope_sha256`.
+    fn put_record(&self, envelope_sha256: &[u8; 32], record_cbor: &[u8]) -> Result<()>;
+
+    /// Retrieves canonical CBOR bytes for `envelope_sha256`, or `Ok(None)` if absent.
+    fn get_record(&self, envelope_sha256: &[u8; 32]) -> Result<Option<Vec<u8>>>;
+
+    /// Returns the last synchronization UTC timestamp for this store (if available).
+    fn last_sync_at(&self) -> Result<Option<DateTime<Utc>>>;
+}
+
+/// Result of resolving a printed QR code against a `GenerationStore` or custom
+/// [`GenerationStoreBackend`] (v1.4 §4.2 4-branch tree).
 #[derive(Debug, Clone)]
 pub enum StoreResolution {
     /// Branch 1 (`qr.org_id != local_org_id`): document belongs to an external organization.
@@ -68,6 +98,67 @@ pub enum StoreResolution {
         index_timestamp: DateTime<Utc>,
         last_sync_at: DateTime<Utc>,
     },
+}
+
+/// Resolves a decoded [`PrintProjectionPayload`] against any pluggable [`GenerationStoreBackend`]
+/// following the exact v1.4 §4.2 4-branch decision tree and v1.6 §4.3 `SHA-256` tamper protection.
+pub fn resolve_print_projection_from_backend(
+    backend: &dyn GenerationStoreBackend,
+    projection: &PrintProjectionPayload,
+    local_org_id: Option<&str>,
+) -> StoreResolution {
+    // Branch 1: external organization (or no local org configured)
+    match local_org_id {
+        Some(local_org) if local_org == projection.org_id => {}
+        _ => {
+            return StoreResolution::ExternalOrganization {
+                issuer_org_id: projection.org_id.clone(),
+            };
+        }
+    }
+
+    // Internal organization: query record CBOR by envelope_sha256
+    match backend.get_record(&projection.envelope_sha256) {
+        Ok(Some(cbor_bytes)) => match from_cbor::<GenerationRecord>(&cbor_bytes) {
+            Ok(record) => {
+                let computed = sha256(&record.attestation_cose);
+                if record.envelope_sha256 != projection.envelope_sha256
+                    || computed != projection.envelope_sha256
+                {
+                    StoreResolution::InternalTampered {
+                        reason: format!(
+                            "generation_store record hash mismatch: expected {}, computed {}",
+                            hex::encode(projection.envelope_sha256),
+                            hex::encode(computed)
+                        ),
+                    }
+                } else {
+                    StoreResolution::InternalResolved { record }
+                }
+            }
+            Err(e) => StoreResolution::InternalTampered {
+                reason: format!("corrupted generation store record CBOR: {e}"),
+            },
+        },
+        Err(e) => StoreResolution::InternalTampered {
+            reason: e.to_string(),
+        },
+        Ok(None) => {
+            let last_sync = backend.last_sync_at().ok().flatten();
+            match last_sync {
+                Some(ts) if projection.index_timestamp <= ts => {
+                    StoreResolution::InternalRecordMissing {
+                        index_timestamp: projection.index_timestamp,
+                        last_sync_at: ts,
+                    }
+                }
+                other => StoreResolution::InternalIndexOutdated {
+                    index_timestamp: projection.index_timestamp,
+                    last_sync_at: other,
+                },
+            }
+        }
+    }
 }
 
 /// Append-only content-addressed store for generated digital envelopes (`records/<2-hex>/<sha256>.cbor`).
@@ -220,8 +311,137 @@ impl GenerationStore {
         Ok(hashes)
     }
 
-    /// Performs lock-free bidirectional union synchronization with a shared LAN store directory
-    /// (v1.4 §3.2 & v1.5 §4). Every copied record is hash-verified against its content address.
+    /// Returns the `<store_root>/templates` directory path (v1.6 §9.3).
+    pub fn templates_dir(&self) -> PathBuf {
+        self.root.join("templates")
+    }
+
+    /// Computes `<store_root>/templates/<safe_id>.acap-tpl` for a template identifier.
+    pub fn template_path(&self, id: &str) -> PathBuf {
+        let safe = sanitize_template_id(id);
+        self.templates_dir().join(format!("{safe}.acap-tpl"))
+    }
+
+    /// Returns the `<store_root>/profile/company_profile.json` path (v1.6 §9.3).
+    pub fn profile_path(&self) -> PathBuf {
+        self.root.join("profile").join("company_profile.json")
+    }
+
+    /// Validates and atomically saves a [`DocumentTemplate`] under
+    /// `<store_root>/templates/<safe_id>.acap-tpl` (v1.6 §9.3).
+    pub fn save_template(&self, tpl: &DocumentTemplate) -> Result<PathBuf> {
+        let logo_png = self
+            .load_company_profile()
+            .ok()
+            .flatten()
+            .filter(|p| p.org_id == tpl.org_id)
+            .and_then(|p| p.center_logo_png_bytes().ok().flatten());
+        let _ = tpl.validate(logo_png.as_deref())?;
+
+        let safe = sanitize_template_id(&tpl.template_id);
+        if safe.is_empty() {
+            return Err(AcapError::TemplateValidation(
+                "template_id must contain valid filename characters".into(),
+            ));
+        }
+        let dest = self.templates_dir().join(format!("{safe}.acap-tpl"));
+        let json = serde_json::to_vec_pretty(tpl)
+            .map_err(|e| AcapError::Store(format!("failed to serialize template JSON: {e}")))?;
+        atomic_write_file(&dest, &json)?;
+        Ok(dest)
+    }
+
+    /// Loads a [`DocumentTemplate`] by `template_id` from `<store_root>/templates/`, returning
+    /// `Ok(None)` if not found.
+    pub fn load_template(&self, id: &str) -> Result<Option<DocumentTemplate>> {
+        if id.trim().is_empty() {
+            return Ok(None);
+        }
+        let path = self.template_path(id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path)?;
+        let tpl: DocumentTemplate = serde_json::from_slice(&bytes).map_err(|e| {
+            AcapError::Store(format!(
+                "corrupted template file {}: {e}",
+                path.display()
+            ))
+        })?;
+        if tpl.template_id != id {
+            return Err(AcapError::Store(format!(
+                "template file {} contains mismatched template_id '{}' (expected '{id}')",
+                path.display(),
+                tpl.template_id
+            )));
+        }
+        Ok(Some(tpl))
+    }
+
+    /// Lists all valid `*.acap-tpl` templates stored in `<store_root>/templates/`, sorted by
+    /// `template_id`.
+    pub fn list_templates(&self) -> Result<Vec<DocumentTemplate>> {
+        let dir = self.templates_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut templates = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || !name.ends_with(".acap-tpl") {
+                continue;
+            }
+            let bytes = fs::read(&path)?;
+            let tpl: DocumentTemplate = serde_json::from_slice(&bytes).map_err(|e| {
+                AcapError::Store(format!(
+                    "corrupted template file {}: {e}",
+                    path.display()
+                ))
+            })?;
+            templates.push(tpl);
+        }
+        templates.sort_by(|a, b| a.template_id.cmp(&b.template_id));
+        Ok(templates)
+    }
+
+    /// Validates and atomically persists [`CompanyProfile`] to
+    /// `<store_root>/profile/company_profile.json` (v1.6 §8.2 & §9.3).
+    pub fn save_company_profile(&self, profile: &CompanyProfile) -> Result<PathBuf> {
+        profile.validate()?;
+        let dest = self.profile_path();
+        let json = serde_json::to_vec_pretty(profile).map_err(|e| {
+            AcapError::Store(format!("failed to serialize company_profile.json: {e}"))
+        })?;
+        atomic_write_file(&dest, &json)?;
+        Ok(dest)
+    }
+
+    /// Loads `<store_root>/profile/company_profile.json`, returning `Ok(None)` if absent.
+    pub fn load_company_profile(&self) -> Result<Option<CompanyProfile>> {
+        let path = self.profile_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path)?;
+        let profile: CompanyProfile = serde_json::from_slice(&bytes).map_err(|e| {
+            AcapError::Store(format!(
+                "corrupted company_profile.json at {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(Some(profile))
+    }
+
+    /// Performs lock-free bidirectional union synchronization of `records/` with a shared LAN
+    /// store directory (v1.4 §3.2 & v1.5 §4). Every copied record is hash-verified against its
+    /// content address.
     pub fn sync_from_lan_dir(
         &self,
         lan_dir: impl AsRef<Path>,
@@ -229,43 +449,134 @@ impl GenerationStore {
     ) -> Result<SyncReport> {
         let lan_path = lan_dir.as_ref();
         let lan_store = GenerationStore::open(lan_path)?;
+        let (pulled_from_lan, pushed_to_lan, skipped_invalid) =
+            self.sync_records_with_lan(&lan_store)?;
 
-        let local_hashes = self.list_record_hashes()?;
-        let lan_hashes = lan_store.list_record_hashes()?;
+        let total_local_records = self.list_record_hashes()?.len();
+        let state = SyncState {
+            last_sync_at: Some(now),
+            synced_from: Some(lan_path.display().to_string()),
+            record_count: total_local_records,
+        };
+        self.write_sync_state(&state)?;
 
-        let mut pulled_from_lan = 0usize;
-        let mut pushed_to_lan = 0usize;
-        let mut skipped_invalid = 0usize;
+        Ok(SyncReport {
+            pulled_from_lan,
+            pushed_to_lan,
+            skipped_invalid,
+            total_local_records,
+            synced_at: now,
+            templates_pulled: 0,
+            templates_pushed: 0,
+            profile_updated: false,
+        })
+    }
 
-        // Pull missing records from LAN into local replica
-        for hash in &lan_hashes {
-            if self.contains(hash) {
-                continue;
+    /// Performs lock-free bidirectional synchronization of `records/`, `templates/*.acap-tpl`,
+    /// and `profile/company_profile.json` with a shared LAN directory (v1.6 §9.3).
+    ///
+    /// Reconciliation rules for templates and `company_profile.json`:
+    /// - Rejects any file whose `org_id` does not match `local_org_id` (when set) or that fails
+    ///   schema / Pre-Flight validation, incrementing `skipped_invalid`.
+    /// - Reconciles differing valid versions deterministically by max `updated_at` UTC with
+    ///   lexicographic `SHA-256` tie-breaker on the file bytes.
+    pub fn sync_workspace_from_lan_dir(
+        &self,
+        lan_dir: impl AsRef<Path>,
+        local_org_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<SyncReport> {
+        let lan_path = lan_dir.as_ref();
+        let lan_store = GenerationStore::open(lan_path)?;
+        let (pulled_from_lan, pushed_to_lan, mut skipped_invalid) =
+            self.sync_records_with_lan(&lan_store)?;
+
+        // 1. Reconcile profile/company_profile.json first so any updated center logo is active
+        //    for template Pre-Flight validation.
+        let local_prof = read_validated_profile(&self.profile_path(), local_org_id, &mut skipped_invalid);
+        let lan_prof =
+            read_validated_profile(&lan_store.profile_path(), local_org_id, &mut skipped_invalid);
+
+        let mut profile_updated = false;
+        let active_profile: Option<CompanyProfile> = match (local_prof, lan_prof) {
+            (None, None) => None,
+            (Some((local_bytes, local_p)), None) => {
+                atomic_write_file(&lan_store.profile_path(), &local_bytes)?;
+                Some(local_p)
             }
-            match lan_store.get(hash) {
-                Ok(Some(rec)) if rec.envelope_sha256 == *hash && sha256(&rec.attestation_cose) == *hash => {
-                    self.put(&rec)?;
-                    pulled_from_lan += 1;
-                }
-                _ => {
-                    skipped_invalid += 1;
+            (None, Some((lan_bytes, lan_p))) => {
+                atomic_write_file(&self.profile_path(), &lan_bytes)?;
+                profile_updated = true;
+                Some(lan_p)
+            }
+            (Some((local_bytes, local_p)), Some((lan_bytes, lan_p))) => {
+                if local_bytes == lan_bytes {
+                    Some(local_p)
+                } else {
+                    let local_rank = (local_p.updated_at, sha256(&local_bytes));
+                    let lan_rank = (lan_p.updated_at, sha256(&lan_bytes));
+                    if lan_rank > local_rank {
+                        atomic_write_file(&self.profile_path(), &lan_bytes)?;
+                        profile_updated = true;
+                        Some(lan_p)
+                    } else {
+                        atomic_write_file(&lan_store.profile_path(), &local_bytes)?;
+                        Some(local_p)
+                    }
                 }
             }
-        }
+        };
 
-        // Push local records missing from LAN into shared LAN store
-        for hash in &local_hashes {
-            if lan_store.contains(hash) {
-                continue;
-            }
-            match self.get(hash) {
-                Ok(Some(rec)) if rec.envelope_sha256 == *hash && sha256(&rec.attestation_cose) == *hash => {
-                    lan_store.put(&rec)?;
-                    pushed_to_lan += 1;
+        let active_logo_png = active_profile
+            .as_ref()
+            .and_then(|p| p.center_logo_png_bytes().ok().flatten());
+
+        // 2. Reconcile templates/*.acap-tpl deterministically by (updated_at, sha256(bytes)).
+        let local_templates = read_validated_templates(
+            &self.templates_dir(),
+            local_org_id,
+            active_logo_png.as_deref(),
+            &mut skipped_invalid,
+        )?;
+        let lan_templates = read_validated_templates(
+            &lan_store.templates_dir(),
+            local_org_id,
+            active_logo_png.as_deref(),
+            &mut skipped_invalid,
+        )?;
+
+        let mut all_ids: BTreeSet<String> = BTreeSet::new();
+        all_ids.extend(local_templates.keys().cloned());
+        all_ids.extend(lan_templates.keys().cloned());
+
+        let mut templates_pulled = 0usize;
+        let mut templates_pushed = 0usize;
+
+        for id in all_ids {
+            match (local_templates.get(&id), lan_templates.get(&id)) {
+                (None, Some((lan_bytes, _))) => {
+                    atomic_write_file(&self.template_path(&id), lan_bytes)?;
+                    templates_pulled += 1;
                 }
-                _ => {
-                    skipped_invalid += 1;
+                (Some((local_bytes, _)), None) => {
+                    atomic_write_file(&lan_store.template_path(&id), local_bytes)?;
+                    templates_pushed += 1;
                 }
+                (Some((local_bytes, local_tpl)), Some((lan_bytes, lan_tpl))) => {
+                    if local_bytes == lan_bytes {
+                        continue;
+                    }
+                    let local_rank = (local_tpl.updated_at, sha256(local_bytes));
+                    let lan_rank = (lan_tpl.updated_at, sha256(lan_bytes));
+                    if lan_rank > local_rank {
+                        atomic_write_file(&self.template_path(&id), lan_bytes)?;
+                        templates_pulled += 1;
+                    } else {
+                        atomic_write_file(&lan_store.template_path(&id), local_bytes)?;
+                        templates_pushed += 1;
+                    }
+                }
+                (None, None) => {}
             }
         }
 
@@ -283,7 +594,60 @@ impl GenerationStore {
             skipped_invalid,
             total_local_records,
             synced_at: now,
+            templates_pulled,
+            templates_pushed,
+            profile_updated,
         })
+    }
+
+    fn sync_records_with_lan(
+        &self,
+        lan_store: &GenerationStore,
+    ) -> Result<(usize, usize, usize)> {
+        let local_hashes = self.list_record_hashes()?;
+        let lan_hashes = lan_store.list_record_hashes()?;
+
+        let mut pulled_from_lan = 0usize;
+        let mut pushed_to_lan = 0usize;
+        let mut skipped_invalid = 0usize;
+
+        // Pull missing records from LAN into local replica
+        for hash in &lan_hashes {
+            if self.contains(hash) {
+                continue;
+            }
+            match lan_store.get(hash) {
+                Ok(Some(rec))
+                    if rec.envelope_sha256 == *hash && sha256(&rec.attestation_cose) == *hash =>
+                {
+                    self.put(&rec)?;
+                    pulled_from_lan += 1;
+                }
+                _ => {
+                    skipped_invalid += 1;
+                }
+            }
+        }
+
+        // Push local records missing from LAN into shared LAN store
+        for hash in &local_hashes {
+            if lan_store.contains(hash) {
+                continue;
+            }
+            match self.get(hash) {
+                Ok(Some(rec))
+                    if rec.envelope_sha256 == *hash && sha256(&rec.attestation_cose) == *hash =>
+                {
+                    lan_store.put(&rec)?;
+                    pushed_to_lan += 1;
+                }
+                _ => {
+                    skipped_invalid += 1;
+                }
+            }
+        }
+
+        Ok((pulled_from_lan, pushed_to_lan, skipped_invalid))
     }
 
     /// Resolves a decoded `PrintProjectionPayload` following the exact 4-branch decision tree
@@ -293,54 +657,146 @@ impl GenerationStore {
         projection: &PrintProjectionPayload,
         local_org_id: Option<&str>,
     ) -> StoreResolution {
-        // Branch 1: external organization (or no local org configured)
-        match local_org_id {
-            Some(local_org) if local_org == projection.org_id => {}
-            _ => {
-                return StoreResolution::ExternalOrganization {
-                    issuer_org_id: projection.org_id.clone(),
-                };
+        resolve_print_projection_from_backend(self, projection, local_org_id)
+    }
+}
+
+impl GenerationStoreBackend for GenerationStore {
+    fn put_record(&self, envelope_sha256: &[u8; 32], record_cbor: &[u8]) -> Result<()> {
+        let record: GenerationRecord = from_cbor(record_cbor)
+            .map_err(|e| AcapError::Store(format!("invalid GenerationRecord CBOR: {e}")))?;
+        if record.envelope_sha256 != *envelope_sha256 {
+            return Err(AcapError::Store(format!(
+                "refusing to store record: record envelope_sha256 {} != key {}",
+                hex::encode(record.envelope_sha256),
+                hex::encode(envelope_sha256)
+            )));
+        }
+        let computed = sha256(&record.attestation_cose);
+        if computed != *envelope_sha256 {
+            return Err(AcapError::Store(format!(
+                "refusing to store record: SHA-256(attestation_cose) {} != envelope_sha256 {}",
+                hex::encode(computed),
+                hex::encode(envelope_sha256)
+            )));
+        }
+        let _ = self.put(&record)?;
+        Ok(())
+    }
+
+    fn get_record(&self, envelope_sha256: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        match self.get(envelope_sha256)? {
+            Some(record) => Ok(Some(to_deterministic_cbor(&record)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn last_sync_at(&self) -> Result<Option<DateTime<Utc>>> {
+        Ok(self.read_sync_state()?.last_sync_at)
+    }
+}
+
+fn sanitize_template_id(id: &str) -> String {
+    id.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
             }
+        })
+        .collect()
+}
+
+fn read_validated_profile(
+    path: &Path,
+    local_org_id: Option<&str>,
+    skipped_invalid: &mut usize,
+) -> Option<(Vec<u8>, CompanyProfile)> {
+    if !path.exists() {
+        return None;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        *skipped_invalid += 1;
+        return None;
+    };
+    let Ok(profile) = serde_json::from_slice::<CompanyProfile>(&bytes) else {
+        *skipped_invalid += 1;
+        return None;
+    };
+    if let Some(expected_org) = local_org_id {
+        if profile.org_id != expected_org {
+            *skipped_invalid += 1;
+            return None;
+        }
+    }
+    if profile.validate().is_err() {
+        *skipped_invalid += 1;
+        return None;
+    }
+    Some((bytes, profile))
+}
+
+fn read_validated_templates(
+    dir: &Path,
+    local_org_id: Option<&str>,
+    logo_png: Option<&[u8]>,
+    skipped_invalid: &mut usize,
+) -> Result<BTreeMap<String, (Vec<u8>, DocumentTemplate)>> {
+    let mut out: BTreeMap<String, (Vec<u8>, DocumentTemplate)> = BTreeMap::new();
+    if !dir.exists() {
+        return Ok(out);
+    }
+
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || !name.ends_with(".acap-tpl") {
+            continue;
         }
 
-        // Internal organization: query content-addressed record by envelope_sha256
-        match self.get(&projection.envelope_sha256) {
-            Ok(Some(record)) => {
-                let computed = sha256(&record.attestation_cose);
-                if record.envelope_sha256 != projection.envelope_sha256
-                    || computed != projection.envelope_sha256
-                {
-                    StoreResolution::InternalTampered {
-                        reason: format!(
-                            "generation_store record hash mismatch: expected {}, computed {}",
-                            hex::encode(projection.envelope_sha256),
-                            hex::encode(computed)
-                        ),
-                    }
-                } else {
-                    StoreResolution::InternalResolved { record }
+        let Ok(bytes) = fs::read(&path) else {
+            *skipped_invalid += 1;
+            continue;
+        };
+        let Ok(tpl) = serde_json::from_slice::<DocumentTemplate>(&bytes) else {
+            *skipped_invalid += 1;
+            continue;
+        };
+        if let Some(expected_org) = local_org_id {
+            if tpl.org_id != expected_org {
+                *skipped_invalid += 1;
+                continue;
+            }
+        }
+        if tpl.validate(logo_png).is_err() {
+            *skipped_invalid += 1;
+            continue;
+        }
+
+        let id = tpl.template_id.clone();
+        match out.get(&id) {
+            Some((prev_bytes, prev_tpl)) => {
+                let prev_rank = (prev_tpl.updated_at, sha256(prev_bytes));
+                let cur_rank = (tpl.updated_at, sha256(&bytes));
+                if cur_rank > prev_rank {
+                    out.insert(id, (bytes, tpl));
                 }
             }
-            Err(e) => StoreResolution::InternalTampered {
-                reason: e.to_string(),
-            },
-            Ok(None) => {
-                let last_sync = self.read_sync_state().ok().and_then(|s| s.last_sync_at);
-                match last_sync {
-                    Some(ts) if projection.index_timestamp <= ts => {
-                        StoreResolution::InternalRecordMissing {
-                            index_timestamp: projection.index_timestamp,
-                            last_sync_at: ts,
-                        }
-                    }
-                    other => StoreResolution::InternalIndexOutdated {
-                        index_timestamp: projection.index_timestamp,
-                        last_sync_at: other,
-                    },
-                }
+            None => {
+                out.insert(id, (bytes, tpl));
             }
         }
     }
+
+    Ok(out)
 }
 
 /// Local repository of imported `.acap-mnd` corporate mandate files (v1.3 §3.1).
@@ -571,7 +1027,7 @@ impl TrustFloorStore {
 }
 
 /// Atomically writes `data` to `dest` via sibling temp file + `sync_all` + `rename`.
-fn atomic_write_file(dest: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_file(dest: &Path, data: &[u8]) -> Result<()> {
     let parent = dest.parent().ok_or_else(|| {
         AcapError::Store(format!("cannot determine parent dir for {}", dest.display()))
     })?;
@@ -1075,5 +1531,196 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_in_memory_generation_store_backend_resolution_and_tamper_detection() {
+        use std::sync::RwLock;
+
+        struct InMemoryBackend {
+            records: RwLock<BTreeMap<[u8; 32], Vec<u8>>>,
+            last_sync: RwLock<Option<DateTime<Utc>>>,
+        }
+
+        impl GenerationStoreBackend for InMemoryBackend {
+            fn put_record(&self, envelope_sha256: &[u8; 32], record_cbor: &[u8]) -> Result<()> {
+                self.records
+                    .write()
+                    .unwrap()
+                    .insert(*envelope_sha256, record_cbor.to_vec());
+                Ok(())
+            }
+            fn get_record(&self, envelope_sha256: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+                Ok(self.records.read().unwrap().get(envelope_sha256).cloned())
+            }
+            fn last_sync_at(&self) -> Result<Option<DateTime<Utc>>> {
+                Ok(*self.last_sync.read().unwrap())
+            }
+        }
+
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 26, 12, 0, 0).unwrap();
+        let backend = InMemoryBackend {
+            records: RwLock::new(BTreeMap::new()),
+            last_sync: RwLock::new(Some(t0 + Duration::minutes(30))),
+        };
+
+        let rec = make_record("org_erp", b"erp-att-bytes", t0);
+        let rec_cbor = to_deterministic_cbor(&rec).unwrap();
+        backend.put_record(&rec.envelope_sha256, &rec_cbor).unwrap();
+
+        let int_proj = make_projection("org_erp", rec.envelope_sha256, t0);
+        assert!(matches!(
+            resolve_print_projection_from_backend(&backend, &int_proj, Some("org_erp")),
+            StoreResolution::InternalResolved { .. }
+        ));
+
+        let ext_proj = make_projection("org_other", rec.envelope_sha256, t0);
+        assert!(matches!(
+            resolve_print_projection_from_backend(&backend, &ext_proj, Some("org_erp")),
+            StoreResolution::ExternalOrganization { .. }
+        ));
+
+        let newer_missing = make_projection("org_erp", sha256(b"new"), t0 + Duration::hours(1));
+        assert!(matches!(
+            resolve_print_projection_from_backend(&backend, &newer_missing, Some("org_erp")),
+            StoreResolution::InternalIndexOutdated { .. }
+        ));
+
+        let older_missing = make_projection("org_erp", sha256(b"old"), t0 + Duration::minutes(10));
+        assert!(matches!(
+            resolve_print_projection_from_backend(&backend, &older_missing, Some("org_erp")),
+            StoreResolution::InternalRecordMissing { .. }
+        ));
+
+        // Tamper stored SQL/memory CBOR blob -> caught as InternalTampered!
+        let mut tampered = rec.clone();
+        tampered.attestation_cose = b"tampered-in-sql-db".to_vec();
+        let bad_cbor = to_deterministic_cbor(&tampered).unwrap();
+        backend.put_record(&rec.envelope_sha256, &bad_cbor).unwrap();
+        assert!(matches!(
+            resolve_print_projection_from_backend(&backend, &int_proj, Some("org_erp")),
+            StoreResolution::InternalTampered { .. }
+        ));
+    }
+
+    #[test]
+    fn workspace_lan_sync_reconciles_templates_and_profile_and_rejects_foreign_org() {
+        use crate::pdf::QrPlacement;
+        use crate::qr::QrVisualStyle;
+        use crate::template::{
+            CompanyContacts, CompanyProfile, DefaultQrStyle, DocumentTemplate, FieldType,
+            TemplateFieldDef, COMPANY_PROFILE_SCHEMA_VERSION, DOCUMENT_TEMPLATE_SCHEMA_VERSION,
+        };
+
+        let pc1_dir = temp_test_dir("ws_pc1");
+        let lan_dir = temp_test_dir("ws_lan");
+        let pc2_dir = temp_test_dir("ws_pc2");
+
+        let pc1 = GenerationStore::open(&pc1_dir).unwrap();
+        let lan = GenerationStore::open(&lan_dir).unwrap();
+        let pc2 = GenerationStore::open(&pc2_dir).unwrap();
+
+        let t1 = Utc.with_ymd_and_hms(2026, 11, 26, 10, 0, 0).unwrap();
+        let t2 = t1 + Duration::hours(1);
+
+        let make_tpl = |id: &str, org_id: &str, name: &str, updated_at: DateTime<Utc>| {
+            DocumentTemplate {
+                schema_version: DOCUMENT_TEMPLATE_SCHEMA_VERSION.into(),
+                template_id: id.into(),
+                org_id: org_id.into(),
+                name: name.into(),
+                description: None,
+                updated_at,
+                include_visible_qr: false,
+                detect_agt_qr: false,
+                critical_fields: vec![TemplateFieldDef {
+                    key: "doc_no".into(),
+                    label: "Doc No".into(),
+                    field_type: FieldType::Text,
+                    currency_code: None,
+                    required: true,
+                    max_length: Some(20),
+                    default_value: None,
+                    options: None,
+                }],
+                reference_page_mm: None,
+                qr_placement: QrPlacement::default(),
+                qr_visual_style: QrVisualStyle::default(),
+            }
+        };
+
+        let make_profile = |org_id: &str, trade: &str, updated_at: DateTime<Utc>| CompanyProfile {
+            schema_version: COMPANY_PROFILE_SCHEMA_VERSION.into(),
+            org_id: org_id.into(),
+            updated_at,
+            trade_name: Some(trade.into()),
+            branch_name: Some("Sede Luanda".into()),
+            contacts: CompanyContacts::default(),
+            center_logo: None,
+            default_qr_style: DefaultQrStyle::default(),
+        };
+
+        // PC1 has v1 of tpl_invoice and profile v1
+        let tpl_v1 = make_tpl("tpl_invoice", "org_local", "Fatura v1", t1);
+        pc1.save_template(&tpl_v1).unwrap();
+        pc1.save_company_profile(&make_profile("org_local", "Brand v1", t1))
+            .unwrap();
+
+        // LAN has newer v2 of tpl_invoice, a second valid template, a newer profile v2,
+        // PLUS a foreign org template and a corrupted template file that MUST be rejected!
+        let tpl_v2 = make_tpl("tpl_invoice", "org_local", "Fatura v2", t2);
+        let tpl_recibo = make_tpl("tpl_recibo", "org_local", "Recibo", t1);
+        let tpl_foreign = make_tpl("tpl_foreign", "org_attacker", "Evil Foreign", t2);
+        lan.save_template(&tpl_v2).unwrap();
+        lan.save_template(&tpl_recibo).unwrap();
+        lan.save_template(&tpl_foreign).unwrap();
+        lan.save_company_profile(&make_profile("org_local", "Brand v2", t2))
+            .unwrap();
+        fs::write(lan.templates_dir().join("corrupt.acap-tpl"), b"{not json").unwrap();
+
+        // PC1 syncs workspace with LAN under local_org_id = "org_local"
+        let rep1 = pc1
+            .sync_workspace_from_lan_dir(&lan_dir, Some("org_local"), t2 + Duration::minutes(5))
+            .unwrap();
+        assert_eq!(rep1.templates_pulled, 2); // tpl_invoice updated to v2 + tpl_recibo pulled
+        assert_eq!(rep1.templates_pushed, 0);
+        assert!(rep1.profile_updated);
+        assert_eq!(rep1.skipped_invalid, 2); // tpl_foreign + corrupt.acap-tpl
+
+        assert_eq!(pc1.load_template("tpl_invoice").unwrap().unwrap().name, "Fatura v2");
+        assert!(pc1.load_template("tpl_recibo").unwrap().is_some());
+        assert!(pc1.load_template("tpl_foreign").unwrap().is_none());
+        assert_eq!(
+            pc1.load_company_profile()
+                .unwrap()
+                .unwrap()
+                .trade_name
+                .as_deref(),
+            Some("Brand v2")
+        );
+
+        // Equal updated_at tie-breaker: PC2 has tpl_tie at t2 with different content from PC1/LAN
+        let tpl_tie_a = make_tpl("tpl_tie", "org_local", "Tie Variant A", t2);
+        let tpl_tie_b = make_tpl("tpl_tie", "org_local", "Tie Variant B", t2);
+        pc1.save_template(&tpl_tie_a).unwrap();
+        pc2.save_template(&tpl_tie_b).unwrap();
+
+        pc1.sync_workspace_from_lan_dir(&lan_dir, Some("org_local"), t2 + Duration::minutes(10))
+            .unwrap();
+        pc2.sync_workspace_from_lan_dir(&lan_dir, Some("org_local"), t2 + Duration::minutes(11))
+            .unwrap();
+        pc1.sync_workspace_from_lan_dir(&lan_dir, Some("org_local"), t2 + Duration::minutes(12))
+            .unwrap();
+
+        // Both PC1 and PC2 deterministically converged to the exact same winning bytes!
+        assert_eq!(
+            pc1.load_template("tpl_tie").unwrap().unwrap(),
+            pc2.load_template("tpl_tie").unwrap().unwrap()
+        );
+        assert_eq!(pc1.list_templates().unwrap().len(), 3);
+
+        let _ = fs::remove_dir_all(&pc1_dir);
+        let _ = fs::remove_dir_all(&lan_dir);
+        let _ = fs::remove_dir_all(&pc2_dir);
     }
 }

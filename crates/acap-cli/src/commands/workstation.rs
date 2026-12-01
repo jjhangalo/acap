@@ -248,7 +248,13 @@ pub fn run_sign(args: SignArgs) -> Result<()> {
         predecessor_manifest_hash,
         format_override: None,
         store: store.as_ref(),
+        store_backend: None,
         trust_floor: trust_floor.as_ref(),
+        sdk_license_cose: None,
+        require_sdk_license: false,
+        requested_features: &[],
+        company_profile: None,
+        detect_agt_qr: false,
         clock: &clock,
     };
 
@@ -379,6 +385,7 @@ pub fn run_verify(args: VerifyArgs) -> Result<ExitCode> {
         expected_context,
         local_org_id: args.local_org.as_deref(),
         store: store.as_ref(),
+        store_backend: None,
         trust_floor: trust_floor.as_ref(),
         mandate_repo: mandate_repo.as_ref(),
         clock: &clock,
