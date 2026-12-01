@@ -364,7 +364,7 @@ fn test_stamp_pdf_for_print_valid_structure_and_inherited_resources() {
     assert_eq!(pixels.len(), w * h);
 
     // Verify Page 1 contents invoke /ACAPQr Do and render the manual short code.
-    let page_content = doc.get_page_content(page1_id).unwrap();
+    let page_content = doc.get_page_content(page1_id);
     let content_text = String::from_utf8_lossy(&page_content);
     assert!(content_text.contains("/ACAPQr Do"));
     assert!(content_text.contains(&caption.short_code));
@@ -815,7 +815,7 @@ fn test_stamp_pdf_for_print_indirect_contents_array() {
         );
     }
 
-    let rendered = String::from_utf8_lossy(&parsed.get_page_content(p1).unwrap()).into_owned();
+    let rendered = String::from_utf8_lossy(&parsed.get_page_content(p1)).into_owned();
     assert!(rendered.contains("Part A"));
     assert!(rendered.contains("Part B"));
     assert!(rendered.contains("/ACAPQr Do"));
