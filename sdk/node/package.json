@@ -1,0 +1,40 @@
+{
+  "name": "@hangalo/acap-sdk",
+  "version": "0.1.0",
+  "description": "Official Node.js / TypeScript N-API SDK for AuthorityEnvelope (ACAP) C-ABI library",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "native",
+    "binding.gyp",
+    "README.md"
+  ],
+  "scripts": {
+    "build:native": "node-gyp rebuild",
+    "build:ts": "tsc -p tsconfig.json",
+    "build": "npm run build:native && npm run build:ts"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "acap",
+    "authority-envelope",
+    "pdf",
+    "cose",
+    "jumbf",
+    "ed25519",
+    "qr",
+    "napi"
+  ],
+  "author": "Hangalo Tecnologias",
+  "license": "UNLICENSED"
+}

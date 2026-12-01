@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>12.0</LangVersion>
+    <IsAotCompatible>true</IsAotCompatible>
+    <RootNamespace>Hangalo.Acap.Sdk</RootNamespace>
+    <PackageId>Hangalo.Acap.Sdk</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Hangalo Tecnologias</Authors>
+    <Description>Official .NET 8.0 LibraryImport P/Invoke SDK for the AuthorityEnvelope (ACAP) C-ABI library.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="Examples\**\*.cs" />
+    <None Include="Examples\**\*.cs" />
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>

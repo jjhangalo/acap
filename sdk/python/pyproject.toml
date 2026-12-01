@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "acap-sdk"
+version = "0.1.0"
+description = "Official Python ctypes SDK for AuthorityEnvelope (ACAP) C-ABI shared library"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Proprietary - Hangalo Tecnologias" }
+authors = [{ name = "Hangalo Tecnologias" }]
+keywords = ["acap", "authority-envelope", "pdf", "cose", "jumbf", "ed25519", "qr"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security :: Cryptography",
+]
+
+[tool.setuptools.packages.find]
+include = ["acap_sdk*"]

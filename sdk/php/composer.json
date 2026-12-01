@@ -1,0 +1,22 @@
+{
+  "name": "hangalo/acap-sdk",
+  "description": "Official PHP 8.1+ native FFI SDK for AuthorityEnvelope (ACAP) C-ABI shared library",
+  "type": "library",
+  "license": "proprietary",
+  "authors": [
+    {
+      "name": "Hangalo Tecnologias"
+    }
+  ],
+  "require": {
+    "php": ">=8.1",
+    "ext-ffi": "*",
+    "ext-json": "*"
+  },
+  "autoload": {
+    "psr-4": {
+      "Hangalo\\Acap\\": "src/"
+    }
+  },
+  "minimum-stability": "stable"
+}
