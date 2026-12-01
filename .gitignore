@@ -9,6 +9,19 @@ test-out/
 # Local private key material (never commit secrets)
 *.sec
 *.key
+*.acap-vault
+*.acap-lic
+
+# Frontend & Tauri desktop build artifacts
+node_modules/
+crates/acap-desktop/ui/dist/
+crates/acap-desktop/src-tauri/target/
+
+# Language SDK build/runtime artifacts
+__pycache__/
+*.pyc
+*.class
+*.node
 
 # OS metadata
 .DS_Store
