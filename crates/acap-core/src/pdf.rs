@@ -1,18 +1,47 @@
 //! PDF hard-binding, incremental JUMBF embedding, exhaustive byte-range verification,
-//! and visual print-copy QR stamping for ACAP (`AuthorityEnvelope`).
+//! free-placement visual QR stamping, and Angolan AGT fiscal QR coexistence for ACAP (`AuthorityEnvelope`).
 
 use std::io::Write;
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use image::{ColorType, GrayImage, Luma};
+use lopdf::content::Content;
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream, StringFormat};
+use qrcode::{Color as QrColor, EcLevel, QrCode};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{AcapError, Result};
 use crate::model::ByteRegion;
+use crate::qr::{self, QrCaptionMode, QrVisualStyle};
 
 /// Canonical MIME type for PDF documents.
 pub const PDF_MIME: &str = "application/pdf";
+
+/// PDF typographic points per millimeter (`72 pt / 25.4 mm`).
+pub const PT_PER_MM: f64 = 72.0 / 25.4;
+
+/// Default margin from visible page edges for quick-anchor placements (`10.0 mm`, v1.6 §5.4).
+pub const DEFAULT_ANCHOR_MARGIN_MM: f64 = 10.0;
+
+/// Minimum physical isolation margin around pre-existing QR codes on the page (`4.0 mm`, v1.6 §7.2).
+pub const QR_COLLISION_MARGIN_MM: f64 = 4.0;
+
+/// Default physical QR stamp width/height in millimeters (`24.0 mm`).
+const DEFAULT_QR_SIZE_MM: f64 = 24.0;
+
+/// Compact-mode caption strip height below the QR symbol (`3.5 mm`).
+const COMPACT_CAPTION_HEIGHT_MM: f64 = 3.5;
+
+/// Expanded-banner internal card padding in millimeters (~6 pt).
+const EXPANDED_PAD_MM: f64 = 2.1;
+
+/// Expanded-banner metadata text column width in millimeters (~168 pt).
+const EXPANDED_TEXT_COL_MM: f64 = 59.0;
+
+/// Maximum Form XObject recursion depth when scanning pages for existing QR codes.
+const MAX_FORM_XOBJECT_DEPTH: usize = 8;
 
 /// PNG 8-byte file signature.
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -39,6 +68,108 @@ pub struct PrintStampCaption {
     pub org_name: String,
     pub author_role: String,
     pub issued_at_iso: String,
+}
+
+/// Target page selection rule for PDF QR stamping (v1.6 §5.4).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PageSelection {
+    /// Page 1 (default).
+    #[default]
+    First,
+    /// Final page of the PDF document.
+    Last,
+    /// Every page in the PDF document.
+    All,
+    /// Specific 1-indexed page number.
+    PageNumber { page: u32 },
+}
+
+/// Quick-anchor or free-coordinate positioning mode for PDF QR stamping (v1.6 §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QrAnchor {
+    /// Horizontally centered near top margin (recommended default for AGT invoice coexistence).
+    #[default]
+    TopCenter,
+    TopLeft,
+    TopRight,
+    BottomRight,
+    BottomLeft,
+    /// Explicit `(x_mm, y_mm)` from visible top-left corner of the target page.
+    CustomXy,
+}
+
+fn default_qr_size_mm() -> f64 {
+    DEFAULT_QR_SIZE_MM
+}
+
+/// Physical placement specification for stamping an ACAP QR onto a PDF page (v1.6 §5.4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QrPlacement {
+    #[serde(default)]
+    pub page_selection: PageSelection,
+    #[serde(default)]
+    pub anchor: QrAnchor,
+    #[serde(default)]
+    pub x_mm: Option<f64>,
+    #[serde(default)]
+    pub y_mm: Option<f64>,
+    #[serde(default = "default_qr_size_mm")]
+    pub size_mm: f64,
+}
+
+impl Default for QrPlacement {
+    fn default() -> Self {
+        Self {
+            page_selection: PageSelection::First,
+            anchor: QrAnchor::TopCenter,
+            x_mm: None,
+            y_mm: None,
+            size_mm: DEFAULT_QR_SIZE_MM,
+        }
+    }
+}
+
+fn default_prevent_qr_collision() -> bool {
+    true
+}
+
+/// Combined options for [`stamp_pdf_with_options`] (v1.6 §5 & §7).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StampPdfOptions {
+    #[serde(default)]
+    pub placement: QrPlacement,
+    #[serde(default)]
+    pub style: QrVisualStyle,
+    #[serde(default = "default_prevent_qr_collision")]
+    pub prevent_qr_collision: bool,
+}
+
+impl Default for StampPdfOptions {
+    fn default() -> Self {
+        Self {
+            placement: QrPlacement::default(),
+            style: QrVisualStyle::default(),
+            prevent_qr_collision: true,
+        }
+    }
+}
+
+/// Pre-existing QR symbol detected on a PDF page along with its visible top-left bounding box
+/// in millimeters `[x_mm, y_mm, width_mm, height_mm]` (v1.6 §7.2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetectedPageQr {
+    /// 1-indexed page number where the QR code was found.
+    pub page: u32,
+    /// `[x_mm, y_mm, width_mm, height_mm]` measured from visible top-left of the page.
+    pub bbox_mm: [f64; 4],
+    /// Decoded QR text payload.
+    pub content: String,
+    /// `true` if `content` starts with `"AC1:"`.
+    pub is_acap: bool,
+    /// `true` if non-ACAP and contains an `https://` fiscal/AGT portal URL candidate.
+    pub is_agt_candidate: bool,
 }
 
 /// Strict anti-polyglot PDF format validation.
@@ -456,37 +587,7 @@ pub fn stamp_pdf_for_print(
     doc.trailer.remove(b"Prev");
     doc.trailer.remove(b"XRefStm");
 
-    let qr_img = image::load_from_memory(qr_png_bytes)
-        .map_err(|e| AcapError::Qr(format!("Failed to decode QR PNG image for stamping: {e}")))?
-        .to_luma8();
-    let (qr_px_w, qr_px_h) = qr_img.dimensions();
-    if qr_px_w == 0 || qr_px_h == 0 {
-        return Err(AcapError::Qr(
-            "QR PNG image has zero width or height".into(),
-        ));
-    }
-
-    let mut compressed_qr = ZlibEncoder::new(Vec::new(), Compression::best());
-    compressed_qr
-        .write_all(qr_img.as_raw())
-        .map_err(|e| AcapError::Pdf(format!("Failed to compress QR image stream: {e}")))?;
-    let qr_flate_bytes = compressed_qr
-        .finish()
-        .map_err(|e| AcapError::Pdf(format!("Failed to finalize QR image Flate stream: {e}")))?;
-
-    let qr_xobj_id = doc.add_object(Stream::new(
-        dictionary! {
-            "Type" => "XObject",
-            "Subtype" => "Image",
-            "Width" => qr_px_w as i64,
-            "Height" => qr_px_h as i64,
-            "ColorSpace" => "DeviceGray",
-            "BitsPerComponent" => 8,
-            "Filter" => "FlateDecode",
-            "Interpolate" => false,
-        },
-        qr_flate_bytes,
-    ));
+    let qr_xobj_id = add_qr_image_xobject(&mut doc, qr_png_bytes)?;
 
     let font_regular_id = doc.add_object(dictionary! {
         "Type" => "Font",
@@ -533,7 +634,14 @@ pub fn stamp_pdf_for_print(
     let issued_pdf = encode_pdf_winansi_literal(&truncate_chars(&caption.issued_at_iso, 30));
 
     // Attach XObject and Fonts to Page 1's /Resources (handling inline, indirect, or inherited dicts).
-    attach_stamp_resources(&mut doc, page1_id, qr_xobj_id, font_regular_id, font_bold_id)?;
+    attach_stamp_resources(
+        &mut doc,
+        page1_id,
+        qr_xobj_id,
+        font_regular_id,
+        font_bold_id,
+        None,
+    )?;
 
     // Determine whether Page 1 already has content streams so we safely isolate graphics state.
     let existing_contents = doc
@@ -584,60 +692,367 @@ pub fn stamp_pdf_for_print(
     let _ = writeln!(ops, "ET");
     let _ = writeln!(ops, "Q");
 
-    let stamp_stream_id = doc.add_object(Stream::new(dictionary! {}, ops));
-
-    let new_contents = match existing_contents {
-        Some(Object::Reference(orig_id)) => {
-            let open_id = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
-            // Per ISO 32000-1 §7.7.3.3, /Contents may be an indirect reference to an Array
-            // of stream references; splice its elements rather than nesting a reference-to-array.
-            let indirect_array = doc
-                .get_object(orig_id)
-                .ok()
-                .and_then(|obj| obj.as_array().ok())
-                .cloned();
-            if let Some(mut arr) = indirect_array {
-                let mut wrapped = Vec::with_capacity(arr.len() + 2);
-                wrapped.push(Object::Reference(open_id));
-                wrapped.append(&mut arr);
-                wrapped.push(Object::Reference(stamp_stream_id));
-                Object::Array(wrapped)
-            } else {
-                Object::Array(vec![
-                    Object::Reference(open_id),
-                    Object::Reference(orig_id),
-                    Object::Reference(stamp_stream_id),
-                ])
-            }
-        }
-        Some(Object::Array(mut arr)) => {
-            let open_id = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
-            let mut wrapped = Vec::with_capacity(arr.len() + 2);
-            wrapped.push(Object::Reference(open_id));
-            wrapped.append(&mut arr);
-            wrapped.push(Object::Reference(stamp_stream_id));
-            Object::Array(wrapped)
-        }
-        Some(other) => {
-            let open_id = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
-            let orig_id = doc.add_object(other);
-            Object::Array(vec![
-                Object::Reference(open_id),
-                Object::Reference(orig_id),
-                Object::Reference(stamp_stream_id),
-            ])
-        }
-        None => Object::Reference(stamp_stream_id),
-    };
-
-    let page_dict = doc
-        .get_dictionary_mut(page1_id)
-        .map_err(|e| AcapError::Pdf(format!("Failed to access Page 1 dictionary: {e}")))?;
-    page_dict.set("Contents", new_contents);
+    append_isolated_stamp_stream(&mut doc, page1_id, existing_contents, ops)?;
 
     let mut out = Vec::new();
     doc.save_to(&mut out)
         .map_err(|e| AcapError::Pdf(format!("Failed to serialize stamped PDF: {e}")))?;
+
+    Ok(out)
+}
+
+/// Stamps a derivative print-ready PDF using v1.6 free placement (`QrPlacement`), visual style
+/// (`CompactCode`, `ExpandedBanner`, or `QrOnly`, with grayscale or RGB center-logo QR XObjects),
+/// `/CropBox` + `/Rotate` compensation, page selection (`first`, `last`, `all`, `page_number`),
+/// and optional AGT/pre-existing QR collision protection (`4.0 mm` isolation margin).
+pub fn stamp_pdf_with_options(
+    signed_pdf: &[u8],
+    qr_png_bytes: &[u8],
+    caption: &PrintStampCaption,
+    options: &StampPdfOptions,
+) -> Result<Vec<u8>> {
+    if !is_valid_pdf_format(signed_pdf) {
+        return Err(AcapError::InvalidFormat(
+            "Input to stamp_pdf_with_options is not a valid PDF".into(),
+        ));
+    }
+
+    let size_mm = options.placement.size_mm;
+    if !size_mm.is_finite() || size_mm <= 0.0 {
+        return Err(AcapError::Pdf(format!(
+            "Invalid QR placement size_mm ({size_mm}): must be finite and > 0"
+        )));
+    }
+
+    let mut doc = Document::load_mem(signed_pdf)
+        .map_err(|e| AcapError::Pdf(format!("Failed to load PDF for print stamping: {e}")))?;
+
+    doc.trailer.remove(b"Prev");
+    doc.trailer.remove(b"XRefStm");
+
+    let pages = doc.get_pages();
+    if pages.is_empty() {
+        return Err(AcapError::Pdf("PDF contains no pages to stamp".into()));
+    }
+
+    let target_pages = resolve_target_pages(&pages, &options.placement.page_selection)?;
+
+    // Validate placement geometry and pre-existing QR collisions across ALL target pages
+    // before mutating the PDF document.
+    let (box_w_mm, box_h_mm) = compute_stamp_box_mm(size_mm, options.style.caption_mode);
+    let mut planned: Vec<(ObjectId, PageGeometry, f64, f64)> =
+        Vec::with_capacity(target_pages.len());
+
+    for (page_num, page_id) in target_pages {
+        let geom = resolve_page_geometry(&doc, page_id);
+        let page_w_mm = geom.visible_w_mm();
+        let page_h_mm = geom.visible_h_mm();
+
+        let (x_mm, y_mm) = compute_anchor_xy_mm(
+            &options.placement,
+            page_w_mm,
+            page_h_mm,
+            box_w_mm,
+            box_h_mm,
+        )?;
+
+        if !x_mm.is_finite()
+            || !y_mm.is_finite()
+            || x_mm < -1e-6
+            || y_mm < -1e-6
+            || x_mm + box_w_mm > page_w_mm + 1e-6
+            || y_mm + box_h_mm > page_h_mm + 1e-6
+        {
+            return Err(AcapError::Pdf(format!(
+                "QR stamp placement [{x_mm:.2}, {y_mm:.2}, {box_w_mm:.2}x{box_h_mm:.2}] mm exceeds page {page_num} bounds ({page_w_mm:.2}x{page_h_mm:.2} mm)"
+            )));
+        }
+
+        if options.prevent_qr_collision {
+            let existing_qrs = detect_existing_page_qrs_in_doc(&doc, page_num, page_id)?;
+            let ax1 = x_mm - QR_COLLISION_MARGIN_MM;
+            let ay1 = y_mm - QR_COLLISION_MARGIN_MM;
+            let ax2 = x_mm + box_w_mm + QR_COLLISION_MARGIN_MM;
+            let ay2 = y_mm + box_h_mm + QR_COLLISION_MARGIN_MM;
+
+            for existing in existing_qrs {
+                let [ex, ey, ew, eh] = existing.bbox_mm;
+                let ex2 = ex + ew;
+                let ey2 = ey + eh;
+                if ax1 < ex2 && ax2 > ex && ay1 < ey2 && ay2 > ey {
+                    return Err(AcapError::QrCollisionWithExistingCode {
+                        page: page_num,
+                        existing_bbox_mm: existing.bbox_mm,
+                    });
+                }
+            }
+        }
+
+        planned.push((page_id, geom, x_mm.max(0.0), y_mm.max(0.0)));
+    }
+
+    // Create shared QR Image XObject (DeviceGray or DeviceRGB) and standard Base-14 Type1 fonts.
+    let qr_xobj_id = add_qr_image_xobject(&mut doc, qr_png_bytes)?;
+    let font_regular_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let font_bold_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica-Bold",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let font_mono_bold_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Courier-Bold",
+        "Encoding" => "WinAnsiEncoding",
+    });
+
+    for (page_id, geom, x_mm, y_mm) in planned {
+        attach_stamp_resources(
+            &mut doc,
+            page_id,
+            qr_xobj_id,
+            font_regular_id,
+            font_bold_id,
+            Some(font_mono_bold_id),
+        )?;
+
+        let existing_contents = doc
+            .get_dictionary(page_id)
+            .ok()
+            .and_then(|d| d.get(b"Contents").ok())
+            .cloned();
+
+        let stamp_ctm = geom.local_box_to_pdf_ctm(x_mm, y_mm, box_w_mm, box_h_mm);
+        let ops = build_styled_stamp_ops(
+            existing_contents.is_some(),
+            stamp_ctm,
+            size_mm,
+            box_w_mm,
+            box_h_mm,
+            &options.style,
+            caption,
+        );
+        append_isolated_stamp_stream(&mut doc, page_id, existing_contents, ops)?;
+    }
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out)
+        .map_err(|e| AcapError::Pdf(format!("Failed to serialize stamped PDF: {e}")))?;
+
+    Ok(out)
+}
+
+/// Detects pre-existing QR codes placed on a specific 1-indexed PDF page by walking its
+/// content stream (tracking `q`/`Q`, `cm` CTM matrices, Image XObjects, and nested Form XObjects),
+/// decoding each Image XObject via `rqrr`, and returning visible top-left millimeter bounding boxes
+/// `[x_mm, y_mm, width_mm, height_mm]` compensated for `/CropBox` and `/Rotate` (v1.6 §7.2).
+pub fn detect_existing_page_qrs(pdf_bytes: &[u8], page_num: u32) -> Result<Vec<DetectedPageQr>> {
+    if page_num == 0 {
+        return Err(AcapError::Pdf(
+            "Page number for detect_existing_page_qrs must be >= 1 (1-indexed)".into(),
+        ));
+    }
+    if !is_valid_pdf_format(pdf_bytes) {
+        return Err(AcapError::InvalidFormat(
+            "Input to detect_existing_page_qrs is not a valid PDF".into(),
+        ));
+    }
+
+    let doc = Document::load_mem(pdf_bytes)
+        .map_err(|e| AcapError::Pdf(format!("Failed to parse PDF for QR detection: {e}")))?;
+    let pages = doc.get_pages();
+    let page_id = *pages.get(&page_num).ok_or_else(|| {
+        AcapError::Pdf(format!(
+            "Page {page_num} does not exist in PDF (total pages: {})",
+            pages.len()
+        ))
+    })?;
+
+    detect_existing_page_qrs_in_doc(&doc, page_num, page_id)
+}
+
+/// Scans a PDF (starting at page 1) via [`detect_existing_page_qrs`] and returns the first
+/// non-ACAP `https://` fiscal/AGT portal URL found in a pre-existing QR code, if any (v1.6 §7.2).
+pub fn extract_agt_portal_url(pdf_bytes: &[u8]) -> Result<Option<String>> {
+    if !is_valid_pdf_format(pdf_bytes) {
+        return Err(AcapError::InvalidFormat(
+            "Input to extract_agt_portal_url is not a valid PDF".into(),
+        ));
+    }
+
+    let doc = Document::load_mem(pdf_bytes)
+        .map_err(|e| AcapError::Pdf(format!("Failed to parse PDF for AGT URL extraction: {e}")))?;
+    let pages = doc.get_pages();
+
+    let mut fallback_https: Option<String> = None;
+    for (&page_num, &page_id) in &pages {
+        let detected = detect_existing_page_qrs_in_doc(&doc, page_num, page_id)?;
+        for qr in detected {
+            if !qr.is_agt_candidate {
+                continue;
+            }
+            if let Some(url) = extract_https_url_token(&qr.content) {
+                let lower = url.to_ascii_lowercase();
+                if lower.contains("minfin.gov.ao") || lower.contains("agt") {
+                    return Ok(Some(url));
+                }
+                if fallback_https.is_none() {
+                    fallback_https = Some(url);
+                }
+            }
+        }
+    }
+
+    Ok(fallback_https)
+}
+
+/// Generates a realistic 1-page A4 Angolan invoice PDF (`210 x 297 mm`) with header text on
+/// the top-left and a pre-existing certified AGT fiscal QR code placed in the top-right header
+/// (`x = 172 mm, y = 10 mm, 28 x 28 mm`), matching standard SAF-T AO / `DS Facto` invoice layout.
+pub fn create_sample_invoice_pdf_with_agt_qr(
+    title: &str,
+    body_lines: &[&str],
+    agt_url: &str,
+) -> Result<Vec<u8>> {
+    let agt_code = QrCode::with_error_correction_level(agt_url.as_bytes(), EcLevel::M)
+        .map_err(|e| AcapError::Qr(format!("Failed to generate AGT sample QR code: {e}")))?;
+    let modules = agt_code.width() as u32;
+    let quiet: u32 = 4;
+    let scale: u32 = 6;
+    let total_px = (modules + 2 * quiet) * scale;
+    let mut gray = GrayImage::from_pixel(total_px, total_px, Luma([255u8]));
+    for my in 0..modules {
+        for mx in 0..modules {
+            if agt_code[(mx as usize, my as usize)] == QrColor::Dark {
+                let px_x = (mx + quiet) * scale;
+                let px_y = (my + quiet) * scale;
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        gray.put_pixel(px_x + dx, px_y + dy, Luma([0u8]));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut flate = ZlibEncoder::new(Vec::new(), Compression::best());
+    flate
+        .write_all(gray.as_raw())
+        .map_err(|e| AcapError::Pdf(format!("Failed to compress AGT QR stream: {e}")))?;
+    let agt_flate = flate
+        .finish()
+        .map_err(|e| AcapError::Pdf(format!("Failed to finalize AGT QR stream: {e}")))?;
+
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+
+    let agt_xobj_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => total_px as i64,
+            "Height" => total_px as i64,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8,
+            "Filter" => "FlateDecode",
+            "Interpolate" => false,
+        },
+        agt_flate,
+    ));
+
+    let font_regular_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let font_bold_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica-Bold",
+        "Encoding" => "WinAnsiEncoding",
+    });
+
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! {
+            "F1" => font_regular_id,
+            "F2" => font_bold_id,
+        },
+        "XObject" => dictionary! {
+            "AGTQr" => agt_xobj_id,
+        },
+    });
+
+    // Exact A4 in PDF points: 210.0 mm x 297.0 mm.
+    let page_w_pt = 210.0 * PT_PER_MM;
+    let page_h_pt = 297.0 * PT_PER_MM;
+    let agt_size_pt = 28.0 * PT_PER_MM;
+    let agt_x_pt = 172.0 * PT_PER_MM;
+    let agt_y_pt = page_h_pt - (10.0 + 28.0) * PT_PER_MM;
+
+    let mut content = Vec::with_capacity(512);
+    // Draw AGT fiscal QR at visible top-right (172..200 mm, 10..38 mm).
+    let _ = writeln!(content, "q");
+    let _ = writeln!(
+        content,
+        "{agt_size_pt:.2} 0 0 {agt_size_pt:.2} {agt_x_pt:.2} {agt_y_pt:.2} cm"
+    );
+    let _ = writeln!(content, "/AGTQr Do");
+    let _ = writeln!(content, "Q");
+
+    // Draw invoice text on top-left and body below header.
+    content.extend_from_slice(b"BT\n/F2 14 Tf\n36 790 Td\n");
+    content.extend_from_slice(&encode_pdf_winansi_literal(title));
+    content.extend_from_slice(b" Tj\n/F1 10 Tf\n0 -24 Td\n");
+    for (idx, line) in body_lines.iter().enumerate() {
+        if idx > 0 {
+            content.extend_from_slice(b"0 -15 Td\n");
+        }
+        content.extend_from_slice(&encode_pdf_winansi_literal(line));
+        content.extend_from_slice(b" Tj\n");
+    }
+    content.extend_from_slice(b"ET\n");
+
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content));
+
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), (page_w_pt as f32).into(), (page_h_pt as f32).into()],
+        "Resources" => resources_id,
+        "Contents" => content_id,
+    });
+
+    let pages = dictionary! {
+        "Type" => "Pages",
+        "Kids" => vec![page_id.into()],
+        "Count" => 1,
+    };
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+
+    let info_id = doc.add_object(dictionary! {
+        "Title" => Object::String(title.as_bytes().to_vec(), StringFormat::Literal),
+        "Producer" => Object::String(b"ACAP Core SDK (AGT Invoice Fixture)".to_vec(), StringFormat::Literal),
+    });
+
+    doc.trailer.set("Root", catalog_id);
+    doc.trailer.set("Info", info_id);
+    doc.compress();
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out)
+        .map_err(|e| AcapError::Pdf(format!("Failed to save sample AGT invoice PDF: {e}")))?;
 
     Ok(out)
 }
@@ -1012,11 +1427,12 @@ fn attach_stamp_resources(
     qr_xobj_id: ObjectId,
     font_regular_id: ObjectId,
     font_bold_id: ObjectId,
+    font_mono_bold_id: Option<ObjectId>,
 ) -> Result<()> {
     // Resolve existing /Resources dictionary (inline, indirect, or inherited from parent).
     let page_res_entry = doc
         .get_dictionary(page_id)
-        .map_err(|e| AcapError::Pdf(format!("Failed to read Page 1 dictionary: {e}")))?
+        .map_err(|e| AcapError::Pdf(format!("Failed to read page dictionary: {e}")))?
         .get(b"Resources")
         .ok()
         .cloned();
@@ -1026,7 +1442,7 @@ fn attach_stamp_resources(
         Some(Object::Dictionary(dict)) => {
             let new_res_id = doc.add_object(Object::Dictionary(dict));
             doc.get_dictionary_mut(page_id)
-                .map_err(|e| AcapError::Pdf(format!("Failed to update Page 1 resources: {e}")))?
+                .map_err(|e| AcapError::Pdf(format!("Failed to update page resources: {e}")))?
                 .set("Resources", Object::Reference(new_res_id));
             new_res_id
         }
@@ -1035,7 +1451,7 @@ fn attach_stamp_resources(
             let inherited = find_inherited_resources(doc, page_id).unwrap_or_default();
             let new_res_id = doc.add_object(Object::Dictionary(inherited));
             doc.get_dictionary_mut(page_id)
-                .map_err(|e| AcapError::Pdf(format!("Failed to attach Page 1 resources: {e}")))?
+                .map_err(|e| AcapError::Pdf(format!("Failed to attach page resources: {e}")))?
                 .set("Resources", Object::Reference(new_res_id));
             new_res_id
         }
@@ -1045,12 +1461,14 @@ fn attach_stamp_resources(
     upsert_subdict_entries(doc, res_obj_id, b"XObject", &[("ACAPQr", qr_xobj_id)])?;
 
     // Update /Font sub-dictionary (handling inline or indirect dictionary).
-    upsert_subdict_entries(
-        doc,
-        res_obj_id,
-        b"Font",
-        &[("ACAPFont", font_regular_id), ("ACAPFontBold", font_bold_id)],
-    )?;
+    let mut font_entries = vec![
+        ("ACAPFont", font_regular_id),
+        ("ACAPFontBold", font_bold_id),
+    ];
+    if let Some(mono_id) = font_mono_bold_id {
+        font_entries.push(("ACAPMonoBold", mono_id));
+    }
+    upsert_subdict_entries(doc, res_obj_id, b"Font", &font_entries)?;
 
     Ok(())
 }
@@ -1176,4 +1594,1013 @@ fn encode_pdf_winansi_literal(text: &str) -> Vec<u8> {
     }
     out.push(b')');
     out
+}
+
+
+// ---------------------------------------------------------------------------
+// v1.6 Stamping, Page Geometry & AGT QR Detection Helpers
+// ---------------------------------------------------------------------------
+
+/// Decodes a QR PNG (grayscale or RGB/RGBA with company center logo) and adds it as an
+/// uninterpolated Flate-compressed PDF Image XObject (`DeviceGray` for L8/L16, `DeviceRGB` for RGB/RGBA).
+fn add_qr_image_xobject(doc: &mut Document, qr_png_bytes: &[u8]) -> Result<ObjectId> {
+    let dyn_img = image::load_from_memory(qr_png_bytes)
+        .map_err(|e| AcapError::Qr(format!("Failed to decode QR PNG image for stamping: {e}")))?;
+
+    let (color_space, width, height, raw_bytes): (&str, u32, u32, Vec<u8>) = match dyn_img.color() {
+        ColorType::L8 | ColorType::L16 => {
+            let luma = dyn_img.to_luma8();
+            let (w, h) = luma.dimensions();
+            ("DeviceGray", w, h, luma.into_raw())
+        }
+        _ => {
+            // Composite any alpha channel onto pure opaque white so RGB center logos never turn dark.
+            let rgba = dyn_img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let mut rgb_raw = Vec::with_capacity((w as usize) * (h as usize) * 3);
+            for px in rgba.pixels() {
+                let a = u16::from(px[3]);
+                let inv_a = 255u16 - a;
+                let r = ((u16::from(px[0]) * a + 255u16 * inv_a + 127u16) / 255u16) as u8;
+                let g = ((u16::from(px[1]) * a + 255u16 * inv_a + 127u16) / 255u16) as u8;
+                let b = ((u16::from(px[2]) * a + 255u16 * inv_a + 127u16) / 255u16) as u8;
+                rgb_raw.push(r);
+                rgb_raw.push(g);
+                rgb_raw.push(b);
+            }
+            ("DeviceRGB", w, h, rgb_raw)
+        }
+    };
+
+    if width == 0 || height == 0 {
+        return Err(AcapError::Qr(
+            "QR PNG image has zero width or height".into(),
+        ));
+    }
+
+    let mut compressed = ZlibEncoder::new(Vec::new(), Compression::best());
+    compressed
+        .write_all(&raw_bytes)
+        .map_err(|e| AcapError::Pdf(format!("Failed to compress QR image stream: {e}")))?;
+    let flate_bytes = compressed
+        .finish()
+        .map_err(|e| AcapError::Pdf(format!("Failed to finalize QR image Flate stream: {e}")))?;
+
+    Ok(doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => width as i64,
+            "Height" => height as i64,
+            "ColorSpace" => color_space,
+            "BitsPerComponent" => 8,
+            "Filter" => "FlateDecode",
+            "Interpolate" => false,
+        },
+        flate_bytes,
+    )))
+}
+
+fn append_isolated_stamp_stream(
+    doc: &mut Document,
+    page_id: ObjectId,
+    existing_contents: Option<Object>,
+    ops: Vec<u8>,
+) -> Result<()> {
+    let stamp_stream_id = doc.add_object(Stream::new(dictionary! {}, ops));
+
+    let new_contents = match existing_contents {
+        Some(Object::Reference(orig_id)) => {
+            let open_id = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
+            // Per ISO 32000-1 §7.7.3.3, /Contents may be an indirect reference to an Array
+            // of stream references; splice its elements rather than nesting a reference-to-array.
+            let indirect_array = doc
+                .get_object(orig_id)
+                .ok()
+                .and_then(|obj| obj.as_array().ok())
+                .cloned();
+            if let Some(mut arr) = indirect_array {
+                let mut wrapped = Vec::with_capacity(arr.len() + 2);
+                wrapped.push(Object::Reference(open_id));
+                wrapped.append(&mut arr);
+                wrapped.push(Object::Reference(stamp_stream_id));
+                Object::Array(wrapped)
+            } else {
+                Object::Array(vec![
+                    Object::Reference(open_id),
+                    Object::Reference(orig_id),
+                    Object::Reference(stamp_stream_id),
+                ])
+            }
+        }
+        Some(Object::Array(mut arr)) => {
+            let open_id = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
+            let mut wrapped = Vec::with_capacity(arr.len() + 2);
+            wrapped.push(Object::Reference(open_id));
+            wrapped.append(&mut arr);
+            wrapped.push(Object::Reference(stamp_stream_id));
+            Object::Array(wrapped)
+        }
+        Some(other) => {
+            let open_id = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
+            let orig_id = doc.add_object(other);
+            Object::Array(vec![
+                Object::Reference(open_id),
+                Object::Reference(orig_id),
+                Object::Reference(stamp_stream_id),
+            ])
+        }
+        None => Object::Reference(stamp_stream_id),
+    };
+
+    let page_dict = doc
+        .get_dictionary_mut(page_id)
+        .map_err(|e| AcapError::Pdf(format!("Failed to access page dictionary: {e}")))?;
+    page_dict.set("Contents", new_contents);
+    Ok(())
+}
+
+/// Normalized visible page box (`/CropBox` fallback `/MediaBox`) and clockwise `/Rotate`
+/// (0, 90, 180, or 270 degrees) for exact visible top-left mm <-> PDF user-space transforms.
+#[derive(Debug, Clone, Copy)]
+struct PageGeometry {
+    llx: f64,
+    lly: f64,
+    urx: f64,
+    ury: f64,
+    rotate: i64,
+}
+
+impl PageGeometry {
+    fn raw_w_pt(self) -> f64 {
+        (self.urx - self.llx).max(1.0)
+    }
+
+    fn raw_h_pt(self) -> f64 {
+        (self.ury - self.lly).max(1.0)
+    }
+
+    fn visible_w_pt(self) -> f64 {
+        match self.rotate {
+            90 | 270 => self.raw_h_pt(),
+            _ => self.raw_w_pt(),
+        }
+    }
+
+    fn visible_h_pt(self) -> f64 {
+        match self.rotate {
+            90 | 270 => self.raw_w_pt(),
+            _ => self.raw_h_pt(),
+        }
+    }
+
+    fn visible_w_mm(self) -> f64 {
+        self.visible_w_pt() / PT_PER_MM
+    }
+
+    fn visible_h_mm(self) -> f64 {
+        self.visible_h_pt() / PT_PER_MM
+    }
+
+    /// Converts a PDF user-space point `(px, py)` into visible top-left millimeters `(vx_mm, vy_mm)`.
+    fn pdf_pt_to_visible_mm(self, px: f64, py: f64) -> (f64, f64) {
+        let u = px - self.llx;
+        let v = py - self.lly;
+        let raw_w = self.raw_w_pt();
+        let raw_h = self.raw_h_pt();
+        let (vx_pt, vy_pt) = match self.rotate {
+            90 => (v, u),
+            180 => (raw_w - u, v),
+            270 => (raw_h - v, raw_w - u),
+            _ => (u, raw_h - v),
+        };
+        (vx_pt / PT_PER_MM, vy_pt / PT_PER_MM)
+    }
+
+    /// Returns a PDF CTM `[a, b, c, d, e, f]` mapping local upright stamp coordinates
+    /// `(lx, ly)` in `[0..box_w_pt, 0..box_h_pt]` (origin at visible bottom-left of stamp)
+    /// into PDF user space so the stamp renders upright and unmirrored on any `/Rotate` page.
+    fn local_box_to_pdf_ctm(
+        self,
+        x_mm: f64,
+        y_mm: f64,
+        _box_w_mm: f64,
+        box_h_mm: f64,
+    ) -> [f64; 6] {
+        let vx = x_mm * PT_PER_MM;
+        let vy = y_mm * PT_PER_MM;
+        let bh = box_h_mm * PT_PER_MM;
+        match self.rotate {
+            90 => [0.0, 1.0, -1.0, 0.0, self.llx + vy + bh, self.lly + vx],
+            180 => [-1.0, 0.0, 0.0, -1.0, self.urx - vx, self.lly + vy + bh],
+            270 => [0.0, -1.0, 1.0, 0.0, self.urx - vy - bh, self.ury - vx],
+            _ => [1.0, 0.0, 0.0, 1.0, self.llx + vx, self.ury - vy - bh],
+        }
+    }
+}
+
+fn resolve_page_geometry(doc: &Document, page_id: ObjectId) -> PageGeometry {
+    let (x0, y0, x1, y1) = resolve_page_box(doc, page_id);
+    let llx = f64::from(x0.min(x1));
+    let lly = f64::from(y0.min(y1));
+    let urx = f64::from(x0.max(x1));
+    let ury = f64::from(y0.max(y1));
+    let rotate = resolve_page_rotate(doc, page_id);
+    PageGeometry {
+        llx,
+        lly,
+        urx,
+        ury,
+        rotate,
+    }
+}
+
+fn resolve_page_rotate(doc: &Document, page_id: ObjectId) -> i64 {
+    let mut current = Some(page_id);
+    let mut hops = 0;
+
+    while let Some(id) = current {
+        if hops > 32 {
+            break;
+        }
+        hops += 1;
+        if let Ok(dict) = doc.get_dictionary(id) {
+            if let Ok(obj) = dict.get(b"Rotate") {
+                let resolved = match obj {
+                    Object::Reference(r) => doc.get_object(*r).ok(),
+                    other => Some(other),
+                };
+                if let Some(Object::Integer(deg)) = resolved {
+                    let norm = ((*deg % 360) + 360) % 360;
+                    return match norm {
+                        90 | 180 | 270 => norm,
+                        _ => 0,
+                    };
+                }
+            }
+            current = dict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
+        } else {
+            break;
+        }
+    }
+    0
+}
+
+fn resolve_target_pages(
+    pages: &std::collections::BTreeMap<u32, ObjectId>,
+    selection: &PageSelection,
+) -> Result<Vec<(u32, ObjectId)>> {
+    match selection {
+        PageSelection::First => {
+            let (&num, &id) = pages
+                .iter()
+                .next()
+                .ok_or_else(|| AcapError::Pdf("PDF contains no pages".into()))?;
+            Ok(vec![(num, id)])
+        }
+        PageSelection::Last => {
+            let (&num, &id) = pages
+                .iter()
+                .next_back()
+                .ok_or_else(|| AcapError::Pdf("PDF contains no pages".into()))?;
+            Ok(vec![(num, id)])
+        }
+        PageSelection::All => Ok(pages.iter().map(|(&n, &id)| (n, id)).collect()),
+        PageSelection::PageNumber { page } => {
+            if *page == 0 {
+                return Err(AcapError::Pdf(
+                    "PageSelection::PageNumber must be >= 1 (1-indexed)".into(),
+                ));
+            }
+            let id = *pages.get(page).ok_or_else(|| {
+                AcapError::Pdf(format!(
+                    "Requested page {page} does not exist (PDF has {} page(s))",
+                    pages.len()
+                ))
+            })?;
+            Ok(vec![(*page, id)])
+        }
+    }
+}
+
+fn compute_stamp_box_mm(size_mm: f64, mode: QrCaptionMode) -> (f64, f64) {
+    match mode {
+        QrCaptionMode::QrOnly => (size_mm, size_mm),
+        QrCaptionMode::CompactCode => (size_mm, size_mm + COMPACT_CAPTION_HEIGHT_MM),
+        QrCaptionMode::ExpandedBanner => (
+            size_mm + 2.0 * EXPANDED_PAD_MM + EXPANDED_TEXT_COL_MM,
+            size_mm + 2.0 * EXPANDED_PAD_MM,
+        ),
+    }
+}
+
+fn compute_anchor_xy_mm(
+    placement: &QrPlacement,
+    page_w_mm: f64,
+    page_h_mm: f64,
+    box_w_mm: f64,
+    box_h_mm: f64,
+) -> Result<(f64, f64)> {
+    match placement.anchor {
+        QrAnchor::TopCenter => Ok(((page_w_mm - box_w_mm) / 2.0, DEFAULT_ANCHOR_MARGIN_MM)),
+        QrAnchor::TopLeft => Ok((DEFAULT_ANCHOR_MARGIN_MM, DEFAULT_ANCHOR_MARGIN_MM)),
+        QrAnchor::TopRight => Ok((
+            page_w_mm - DEFAULT_ANCHOR_MARGIN_MM - box_w_mm,
+            DEFAULT_ANCHOR_MARGIN_MM,
+        )),
+        QrAnchor::BottomLeft => Ok((
+            DEFAULT_ANCHOR_MARGIN_MM,
+            page_h_mm - DEFAULT_ANCHOR_MARGIN_MM - box_h_mm,
+        )),
+        QrAnchor::BottomRight => Ok((
+            page_w_mm - DEFAULT_ANCHOR_MARGIN_MM - box_w_mm,
+            page_h_mm - DEFAULT_ANCHOR_MARGIN_MM - box_h_mm,
+        )),
+        QrAnchor::CustomXy => match (placement.x_mm, placement.y_mm) {
+            (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Ok((x, y)),
+            _ => Err(AcapError::Pdf(
+                "QrAnchor::CustomXy requires finite x_mm and y_mm coordinates".into(),
+            )),
+        },
+    }
+}
+
+fn build_styled_stamp_ops(
+    has_existing_contents: bool,
+    stamp_ctm: [f64; 6],
+    size_mm: f64,
+    box_w_mm: f64,
+    box_h_mm: f64,
+    style: &QrVisualStyle,
+    caption: &PrintStampCaption,
+) -> Vec<u8> {
+    let size_pt = size_mm * PT_PER_MM;
+    let box_w_pt = box_w_mm * PT_PER_MM;
+    let box_h_pt = box_h_mm * PT_PER_MM;
+
+    let mut ops = Vec::with_capacity(512);
+    if has_existing_contents {
+        ops.extend_from_slice(b"Q\n");
+    }
+    let _ = writeln!(ops, "q");
+    let _ = writeln!(
+        ops,
+        "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} cm",
+        stamp_ctm[0], stamp_ctm[1], stamp_ctm[2], stamp_ctm[3], stamp_ctm[4], stamp_ctm[5]
+    );
+
+    match style.caption_mode {
+        QrCaptionMode::QrOnly => {
+            // Opaque white backing + optional thin border
+            let _ = writeln!(ops, "1 1 1 rg");
+            if style.border {
+                let _ = writeln!(ops, "0.2 0.2 0.2 RG");
+                let _ = writeln!(ops, "0.5 w");
+                let _ = writeln!(ops, "0 0 {box_w_pt:.2} {box_h_pt:.2} re B");
+            } else {
+                let _ = writeln!(ops, "0 0 {box_w_pt:.2} {box_h_pt:.2} re f");
+            }
+            let _ = writeln!(ops, "q");
+            let _ = writeln!(ops, "{size_pt:.2} 0 0 {size_pt:.2} 0 0 cm");
+            let _ = writeln!(ops, "/ACAPQr Do");
+            let _ = writeln!(ops, "Q");
+        }
+        QrCaptionMode::CompactCode => {
+            let cap_h_pt = COMPACT_CAPTION_HEIGHT_MM * PT_PER_MM;
+            // Opaque white backing over QR + discrete short-code footer strip
+            let _ = writeln!(ops, "1 1 1 rg");
+            if style.border {
+                let _ = writeln!(ops, "0.2 0.2 0.2 RG");
+                let _ = writeln!(ops, "0.5 w");
+                let _ = writeln!(ops, "0 0 {box_w_pt:.2} {box_h_pt:.2} re B");
+            } else {
+                let _ = writeln!(ops, "0 0 {box_w_pt:.2} {box_h_pt:.2} re f");
+            }
+            // Square QR sitting directly above the caption strip
+            let _ = writeln!(ops, "q");
+            let _ = writeln!(ops, "{size_pt:.2} 0 0 {size_pt:.2} 0 {cap_h_pt:.2} cm");
+            let _ = writeln!(ops, "/ACAPQr Do");
+            let _ = writeln!(ops, "Q");
+
+            // Centered discrete monospaced ACAP-XXXX-XXXX code underneath (~6 pt Courier-Bold)
+            let code_trimmed = truncate_chars(&caption.short_code, 20);
+            let char_count = code_trimmed.chars().count().max(1) as f64;
+            // Courier glyph advance is fixed at 0.60 * font_size.
+            let font_size = ((box_w_pt - 3.0) / (char_count * 0.60)).clamp(4.0, 6.0);
+            let text_w = char_count * 0.60 * font_size;
+            let text_x = ((box_w_pt - text_w) / 2.0).max(1.0);
+            let text_y = ((cap_h_pt - font_size * 0.72) / 2.0 + 0.6).max(1.0);
+            let code_pdf = encode_pdf_winansi_literal(&code_trimmed);
+
+            let _ = writeln!(ops, "0 0 0 rg");
+            let _ = writeln!(ops, "BT");
+            let _ = writeln!(ops, "/ACAPMonoBold {font_size:.2} Tf");
+            let _ = writeln!(ops, "{text_x:.2} {text_y:.2} Td");
+            ops.extend_from_slice(&code_pdf);
+            ops.extend_from_slice(b" Tj\n");
+            let _ = writeln!(ops, "ET");
+        }
+        QrCaptionMode::ExpandedBanner => {
+            let pad_pt = EXPANDED_PAD_MM * PT_PER_MM;
+            let text_x = pad_pt + size_pt + 8.0;
+            let text_top_y = box_h_pt - 14.0;
+
+            let short_code_pdf =
+                encode_pdf_winansi_literal(&truncate_chars(&caption.short_code, 28));
+            let org_pdf = encode_pdf_winansi_literal(&truncate_chars(&caption.org_name, 30));
+            let role_pdf = encode_pdf_winansi_literal(&truncate_chars(&caption.author_role, 30));
+            let issued_pdf =
+                encode_pdf_winansi_literal(&truncate_chars(&caption.issued_at_iso, 30));
+
+            let _ = writeln!(ops, "1 1 1 rg");
+            let _ = writeln!(ops, "0.15 0.15 0.15 RG");
+            let _ = writeln!(ops, "0.75 w");
+            let _ = writeln!(ops, "0 0 {box_w_pt:.2} {box_h_pt:.2} re B");
+
+            let _ = writeln!(ops, "q");
+            let _ = writeln!(
+                ops,
+                "{size_pt:.2} 0 0 {size_pt:.2} {pad_pt:.2} {pad_pt:.2} cm"
+            );
+            let _ = writeln!(ops, "/ACAPQr Do");
+            let _ = writeln!(ops, "Q");
+
+            let _ = writeln!(ops, "0 0 0 rg");
+            let _ = writeln!(ops, "BT");
+            let _ = writeln!(ops, "/ACAPFontBold 7.5 Tf");
+            let _ = writeln!(ops, "{text_x:.2} {text_top_y:.2} Td");
+            ops.extend_from_slice(b"(ACAP VERIFICACAO IMPRESSA) Tj\n");
+            let _ = writeln!(ops, "/ACAPFontBold 8.5 Tf");
+            let _ = writeln!(ops, "0 -11.5 Td");
+            ops.extend_from_slice(&short_code_pdf);
+            ops.extend_from_slice(b" Tj\n");
+            let _ = writeln!(ops, "/ACAPFont 7 Tf");
+            let _ = writeln!(ops, "0 -12 Td");
+            ops.extend_from_slice(&org_pdf);
+            ops.extend_from_slice(b" Tj\n");
+            let _ = writeln!(ops, "0 -10 Td");
+            ops.extend_from_slice(&role_pdf);
+            ops.extend_from_slice(b" Tj\n");
+            let _ = writeln!(ops, "0 -10 Td");
+            ops.extend_from_slice(&issued_pdf);
+            ops.extend_from_slice(b" Tj\n");
+            let _ = writeln!(ops, "0.35 0.35 0.35 rg");
+            let _ = writeln!(ops, "/ACAPFont 6 Tf");
+            let _ = writeln!(ops, "0 -11.5 Td");
+            ops.extend_from_slice(b"(Verificar offline via ACAP) Tj\n");
+            let _ = writeln!(ops, "ET");
+        }
+    }
+
+    let _ = writeln!(ops, "Q");
+    ops
+}
+
+fn detect_existing_page_qrs_in_doc(
+    doc: &Document,
+    page_num: u32,
+    page_id: ObjectId,
+) -> Result<Vec<DetectedPageQr>> {
+    let geom = resolve_page_geometry(doc, page_id);
+    let resources = resolve_page_resources(doc, page_id);
+    let content_bytes = doc.get_page_content(page_id);
+    if content_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let content = Content::decode(&content_bytes).map_err(|e| {
+        AcapError::Pdf(format!(
+            "Failed to decode content stream of page {page_num}: {e}"
+        ))
+    })?;
+
+    let mut detected = Vec::new();
+    let identity = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
+    scan_content_ops_for_qrs(
+        doc,
+        page_num,
+        geom,
+        resources.as_ref(),
+        &content.operations,
+        identity,
+        0,
+        &mut detected,
+    );
+
+    Ok(detected)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_content_ops_for_qrs(
+    doc: &Document,
+    page_num: u32,
+    geom: PageGeometry,
+    resources: Option<&Dictionary>,
+    ops: &[lopdf::content::Operation],
+    initial_ctm: [f64; 6],
+    depth: usize,
+    out: &mut Vec<DetectedPageQr>,
+) {
+    let mut ctm = initial_ctm;
+    let mut stack: Vec<[f64; 6]> = Vec::new();
+
+    for op in ops {
+        match op.operator.as_str() {
+            "q" => stack.push(ctm),
+            "Q" => {
+                ctm = stack.pop().unwrap_or(initial_ctm);
+            }
+            "cm" if op.operands.len() == 6 => {
+                if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                    obj_as_f64(&op.operands[0]),
+                    obj_as_f64(&op.operands[1]),
+                    obj_as_f64(&op.operands[2]),
+                    obj_as_f64(&op.operands[3]),
+                    obj_as_f64(&op.operands[4]),
+                    obj_as_f64(&op.operands[5]),
+                ) {
+                    ctm = concat_ctm(ctm, [a, b, c, d, e, f]);
+                }
+            }
+            "Do" if op.operands.len() == 1 => {
+                let Some(res) = resources else { continue };
+                let Ok(name) = op.operands[0].as_name() else {
+                    continue;
+                };
+                let Some(xobj_stream) = resolve_xobject_stream(doc, res, name) else {
+                    continue;
+                };
+                let subtype = xobj_stream
+                    .dict
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|o| o.as_name().ok());
+                match subtype {
+                    Some(b"Image") => {
+                        if let Some(gray) = decode_pdf_image_xobject_to_luma(doc, xobj_stream) {
+                            let mut qr_hits = qr::decode_all_qr_texts_from_luma(&gray);
+                            if qr_hits.is_empty() && gray.width().max(gray.height()) < 300 {
+                                let upscaled = image::imageops::resize(
+                                    &gray,
+                                    gray.width() * 2,
+                                    gray.height() * 2,
+                                    image::imageops::FilterType::Nearest,
+                                );
+                                qr_hits = qr::decode_all_qr_texts_from_luma(&upscaled);
+                            }
+
+                            let single_full_qr = qr_hits.len() == 1
+                                && (qr_hits[0].1[2] - qr_hits[0].1[0]) >= 0.45
+                                && (qr_hits[0].1[3] - qr_hits[0].1[1]) >= 0.45;
+
+                            for (text, [nx1, ny1, nx2, ny2]) in qr_hits {
+                                let (u1, v1, u2, v2) = if single_full_qr {
+                                    (0.0, 0.0, 1.0, 1.0)
+                                } else {
+                                    // PDF image rows run top-to-bottom mapped onto v in [1..0].
+                                    (nx1, 1.0 - ny2, nx2, 1.0 - ny1)
+                                };
+                                let corners = [(u1, v1), (u2, v1), (u2, v2), (u1, v2)];
+                                let mut min_x = f64::INFINITY;
+                                let mut min_y = f64::INFINITY;
+                                let mut max_x = f64::NEG_INFINITY;
+                                let mut max_y = f64::NEG_INFINITY;
+                                for (u, v) in corners {
+                                    let (px, py) = apply_ctm(ctm, u, v);
+                                    let (vx_mm, vy_mm) = geom.pdf_pt_to_visible_mm(px, py);
+                                    min_x = min_x.min(vx_mm);
+                                    min_y = min_y.min(vy_mm);
+                                    max_x = max_x.max(vx_mm);
+                                    max_y = max_y.max(vy_mm);
+                                }
+                                let bbox_mm = [
+                                    min_x,
+                                    min_y,
+                                    (max_x - min_x).max(0.0),
+                                    (max_y - min_y).max(0.0),
+                                ];
+                                let trimmed = text.trim();
+                                let is_acap = trimmed.starts_with(qr::QR_PREFIX);
+                                let is_agt_candidate = !is_acap
+                                    && trimmed.to_ascii_lowercase().contains("https://");
+                                push_unique_detected_qr(
+                                    out,
+                                    DetectedPageQr {
+                                        page: page_num,
+                                        bbox_mm,
+                                        content: trimmed.to_string(),
+                                        is_acap,
+                                        is_agt_candidate,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Some(b"Form") if depth < MAX_FORM_XOBJECT_DEPTH => {
+                        let form_matrix = xobj_stream
+                            .dict
+                            .get(b"Matrix")
+                            .ok()
+                            .and_then(|o| resolve_number_array_6(doc, o))
+                            .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                        let form_ctm = concat_ctm(ctm, form_matrix);
+                        let form_res_owned = xobj_stream
+                            .dict
+                            .get(b"Resources")
+                            .ok()
+                            .and_then(|o| resolve_dict_ref(doc, o).cloned());
+                        let effective_res = form_res_owned.as_ref().or(resources);
+                        let raw_form = xobj_stream
+                            .decompressed_content()
+                            .unwrap_or_else(|_| xobj_stream.content.clone());
+                        if let Ok(form_content) = Content::decode(&raw_form) {
+                            scan_content_ops_for_qrs(
+                                doc,
+                                page_num,
+                                geom,
+                                effective_res,
+                                &form_content.operations,
+                                form_ctm,
+                                depth + 1,
+                                out,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_unique_detected_qr(list: &mut Vec<DetectedPageQr>, cand: DetectedPageQr) {
+    let dup = list.iter().any(|existing| {
+        existing.content == cand.content
+            && (existing.bbox_mm[0] - cand.bbox_mm[0]).abs() < 1.0
+            && (existing.bbox_mm[1] - cand.bbox_mm[1]).abs() < 1.0
+            && (existing.bbox_mm[2] - cand.bbox_mm[2]).abs() < 1.0
+            && (existing.bbox_mm[3] - cand.bbox_mm[3]).abs() < 1.0
+    });
+    if !dup {
+        list.push(cand);
+    }
+}
+
+/// Concatenates PDF CTM: applies `op_m` first, then `current_ctm` (`M_new = M_op * CTM`).
+fn concat_ctm(current: [f64; 6], op_m: [f64; 6]) -> [f64; 6] {
+    let [a2, b2, c2, d2, e2, f2] = current;
+    let [a1, b1, c1, d1, e1, f1] = op_m;
+    [
+        a2 * a1 + c2 * b1,
+        b2 * a1 + d2 * b1,
+        a2 * c1 + c2 * d1,
+        b2 * c1 + d2 * d1,
+        a2 * e1 + c2 * f1 + e2,
+        b2 * e1 + d2 * f1 + f2,
+    ]
+}
+
+fn apply_ctm(ctm: [f64; 6], x: f64, y: f64) -> (f64, f64) {
+    (
+        ctm[0] * x + ctm[2] * y + ctm[4],
+        ctm[1] * x + ctm[3] * y + ctm[5],
+    )
+}
+
+fn obj_as_f64(obj: &Object) -> Option<f64> {
+    match obj {
+        Object::Real(v) => Some(f64::from(*v)),
+        Object::Integer(v) => Some(*v as f64),
+        _ => None,
+    }
+}
+
+fn resolve_number_array_6(doc: &Document, obj: &Object) -> Option<[f64; 6]> {
+    let resolved = match obj {
+        Object::Reference(id) => doc.get_object(*id).ok()?,
+        other => other,
+    };
+    let arr = resolved.as_array().ok()?;
+    if arr.len() != 6 {
+        return None;
+    }
+    Some([
+        obj_as_f64(&arr[0])?,
+        obj_as_f64(&arr[1])?,
+        obj_as_f64(&arr[2])?,
+        obj_as_f64(&arr[3])?,
+        obj_as_f64(&arr[4])?,
+        obj_as_f64(&arr[5])?,
+    ])
+}
+
+fn resolve_dict_ref<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Dictionary> {
+    match obj {
+        Object::Dictionary(d) => Some(d),
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        _ => None,
+    }
+}
+
+fn resolve_page_resources(doc: &Document, page_id: ObjectId) -> Option<Dictionary> {
+    if let Ok(page_dict) = doc.get_dictionary(page_id) {
+        if let Ok(res_obj) = page_dict.get(b"Resources") {
+            if let Some(d) = resolve_dict_ref(doc, res_obj) {
+                return Some(d.clone());
+            }
+        }
+    }
+    find_inherited_resources(doc, page_id)
+}
+
+fn resolve_xobject_stream<'a>(
+    doc: &'a Document,
+    resources: &'a Dictionary,
+    name: &[u8],
+) -> Option<&'a Stream> {
+    let xobj_entry = resources.get(b"XObject").ok()?;
+    let xobj_dict = resolve_dict_ref(doc, xobj_entry)?;
+    let target = xobj_dict.get(name).ok()?;
+    match target {
+        Object::Reference(id) => doc.get_object(*id).ok()?.as_stream().ok(),
+        Object::Stream(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn extract_filter_names(doc: &Document, dict: &Dictionary) -> Vec<Vec<u8>> {
+    let Ok(filter_obj) = dict.get(b"Filter") else {
+        return Vec::new();
+    };
+    let resolved = match filter_obj {
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(o) => o,
+            Err(_) => return Vec::new(),
+        },
+        other => other,
+    };
+    match resolved {
+        Object::Name(n) => vec![n.clone()],
+        Object::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                let item_r = match item {
+                    Object::Reference(id) => doc.get_object(*id).ok()?,
+                    other => other,
+                };
+                item_r.as_name().ok().map(|n| n.to_vec())
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Decodes a PDF Image XObject stream into a grayscale `GrayImage` for `rqrr` detection.
+/// Supports `DCTDecode` (JPEG), `FlateDecode` and uncompressed `DeviceGray` (1-bit / 8-bit),
+/// `DeviceRGB` (8-bit), `DeviceCMYK` (8-bit), and `[/Indexed ...]` palettes.
+fn decode_pdf_image_xobject_to_luma(doc: &Document, stream: &Stream) -> Option<GrayImage> {
+    let filters = extract_filter_names(doc, &stream.dict);
+
+    // 1. Handle DCTDecode (JPEG raw bytes, optionally wrapped in outer FlateDecode).
+    if filters.last().map(|f| f.as_slice()) == Some(b"DCTDecode") {
+        let jpeg_bytes = if filters.len() == 2 && filters[0].as_slice() == b"FlateDecode" {
+            let mut dec = flate2::read::ZlibDecoder::new(stream.content.as_slice());
+            let mut out = Vec::new();
+            std::io::Read::read_to_end(&mut dec, &mut out).ok()?;
+            out
+        } else if filters.len() == 1 {
+            stream.content.clone()
+        } else {
+            return None;
+        };
+        return image::load_from_memory(&jpeg_bytes)
+            .ok()
+            .map(|img| img.to_luma8());
+    }
+
+    // 2. Uncompressed or standard PDF-decompressible pixel buffers.
+    let width = resolve_int_field(doc, &stream.dict, b"Width")? as u32;
+    let height = resolve_int_field(doc, &stream.dict, b"Height")? as u32;
+    if width == 0 || height == 0 || width > 12_000 || height > 12_000 {
+        return None;
+    }
+
+    let bpc = resolve_int_field(doc, &stream.dict, b"BitsPerComponent").unwrap_or(8) as u32;
+    let raw = if filters.is_empty() {
+        stream.content.clone()
+    } else {
+        stream.decompressed_content().ok()?
+    };
+
+    let invert_decode = is_inverted_decode(doc, &stream.dict);
+    let cs_obj = stream.dict.get(b"ColorSpace").ok().and_then(|o| match o {
+        Object::Reference(id) => doc.get_object(*id).ok(),
+        other => Some(other),
+    });
+
+    // Check Indexed color space: [/Indexed base hival lookup]
+    if let Some(Object::Array(arr)) = cs_obj {
+        if arr.first().and_then(|o| o.as_name().ok()) == Some(b"Indexed") && arr.len() >= 4 {
+            return decode_indexed_image_to_luma(doc, arr, width, height, bpc, &raw);
+        }
+    }
+
+    let cs_name: &[u8] = match cs_obj {
+        Some(Object::Name(n)) => n.as_slice(),
+        Some(Object::Array(arr)) => arr
+            .first()
+            .and_then(|o| o.as_name().ok())
+            .unwrap_or(b"DeviceGray"),
+        _ => b"DeviceGray",
+    };
+
+    match (cs_name, bpc) {
+        (b"DeviceGray" | b"CalGray", 8) => {
+            let expected = (width as usize).checked_mul(height as usize)?;
+            if raw.len() < expected {
+                return None;
+            }
+            let mut pixels = raw[..expected].to_vec();
+            if invert_decode {
+                for p in &mut pixels {
+                    *p = 255 - *p;
+                }
+            }
+            GrayImage::from_raw(width, height, pixels)
+        }
+        (b"DeviceGray" | b"CalGray", 1) => {
+            let row_bytes = (width as usize).div_ceil(8);
+            if raw.len() < row_bytes.checked_mul(height as usize)? {
+                return None;
+            }
+            let mut img = GrayImage::new(width, height);
+            for y in 0..height {
+                let row = &raw[(y as usize) * row_bytes..];
+                for x in 0..width {
+                    let bit = (row[(x as usize) / 8] >> (7 - (x & 7))) & 1;
+                    let mut val = if bit == 0 { 0u8 } else { 255u8 };
+                    if invert_decode {
+                        val = 255 - val;
+                    }
+                    img.put_pixel(x, y, Luma([val]));
+                }
+            }
+            Some(img)
+        }
+        (b"DeviceRGB" | b"CalRGB", 8) => {
+            let expected = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
+            if raw.len() < expected {
+                return None;
+            }
+            let mut luma = Vec::with_capacity((width as usize) * (height as usize));
+            for rgb in raw[..expected].chunks_exact(3) {
+                let y = ((77u32 * u32::from(rgb[0])
+                    + 150u32 * u32::from(rgb[1])
+                    + 29u32 * u32::from(rgb[2]))
+                    >> 8) as u8;
+                luma.push(if invert_decode { 255 - y } else { y });
+            }
+            GrayImage::from_raw(width, height, luma)
+        }
+        (b"DeviceCMYK", 8) => {
+            let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+            if raw.len() < expected {
+                return None;
+            }
+            let mut luma = Vec::with_capacity((width as usize) * (height as usize));
+            for cmyk in raw[..expected].chunks_exact(4) {
+                let k_inv = 255u32 - u32::from(cmyk[3]);
+                let r = ((255u32 - u32::from(cmyk[0])) * k_inv) / 255;
+                let g = ((255u32 - u32::from(cmyk[1])) * k_inv) / 255;
+                let b = ((255u32 - u32::from(cmyk[2])) * k_inv) / 255;
+                let y = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
+                luma.push(y);
+            }
+            GrayImage::from_raw(width, height, luma)
+        }
+        _ => None,
+    }
+}
+
+fn decode_indexed_image_to_luma(
+    doc: &Document,
+    cs_arr: &[Object],
+    width: u32,
+    height: u32,
+    bpc: u32,
+    raw: &[u8],
+) -> Option<GrayImage> {
+    let base_obj = match &cs_arr[1] {
+        Object::Reference(id) => doc.get_object(*id).ok()?,
+        other => other,
+    };
+    let base_channels: usize = match base_obj {
+        Object::Name(n) if n.as_slice() == b"DeviceRGB" || n.as_slice() == b"CalRGB" => 3,
+        Object::Name(n) if n.as_slice() == b"DeviceGray" || n.as_slice() == b"CalGray" => 1,
+        _ => return None,
+    };
+
+    let lookup_obj = match &cs_arr[3] {
+        Object::Reference(id) => doc.get_object(*id).ok()?,
+        other => other,
+    };
+    let palette: Vec<u8> = match lookup_obj {
+        Object::String(bytes, _) => bytes.clone(),
+        Object::Stream(s) => s
+            .decompressed_content()
+            .unwrap_or_else(|_| s.content.clone()),
+        _ => return None,
+    };
+
+    let lookup_luma = |idx: usize| -> u8 {
+        let base = idx * base_channels;
+        if base + base_channels > palette.len() {
+            return 255;
+        }
+        if base_channels == 1 {
+            palette[base]
+        } else {
+            ((77u32 * u32::from(palette[base])
+                + 150u32 * u32::from(palette[base + 1])
+                + 29u32 * u32::from(palette[base + 2]))
+                >> 8) as u8
+        }
+    };
+
+    let mut img = GrayImage::new(width, height);
+    match bpc {
+        8 => {
+            let expected = (width as usize).checked_mul(height as usize)?;
+            if raw.len() < expected {
+                return None;
+            }
+            for y in 0..height {
+                for x in 0..width {
+                    let idx = usize::from(raw[(y as usize) * (width as usize) + (x as usize)]);
+                    img.put_pixel(x, y, Luma([lookup_luma(idx)]));
+                }
+            }
+            Some(img)
+        }
+        1 => {
+            let row_bytes = (width as usize).div_ceil(8);
+            if raw.len() < row_bytes.checked_mul(height as usize)? {
+                return None;
+            }
+            for y in 0..height {
+                let row = &raw[(y as usize) * row_bytes..];
+                for x in 0..width {
+                    let bit = usize::from((row[(x as usize) / 8] >> (7 - (x & 7))) & 1);
+                    img.put_pixel(x, y, Luma([lookup_luma(bit)]));
+                }
+            }
+            Some(img)
+        }
+        _ => None,
+    }
+}
+
+fn resolve_int_field(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<i64> {
+    let val = dict.get(key).ok()?;
+    match val {
+        Object::Reference(id) => doc.get_object(*id).ok()?.as_i64().ok(),
+        other => other.as_i64().ok(),
+    }
+}
+
+fn is_inverted_decode(doc: &Document, dict: &Dictionary) -> bool {
+    let Ok(obj) = dict.get(b"Decode") else {
+        return false;
+    };
+    let resolved = match obj {
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(o) => o,
+            Err(_) => return false,
+        },
+        other => other,
+    };
+    let Ok(arr) = resolved.as_array() else {
+        return false;
+    };
+    if arr.len() < 2 {
+        return false;
+    }
+    matches!((obj_as_f64(&arr[0]), obj_as_f64(&arr[1])), (Some(a), Some(b)) if a > b)
+}
+
+fn extract_https_url_token(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let start = lower.find("https://")?;
+    let rest = &trimmed[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c.is_control())
+        .unwrap_or(rest.len());
+    let url = &rest[..end];
+    if url.len() > "https://".len() {
+        Some(url.to_string())
+    } else {
+        None
+    }
 }
