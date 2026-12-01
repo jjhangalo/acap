@@ -16,6 +16,7 @@ test-out/
 node_modules/
 crates/acap-desktop/ui/dist/
 crates/acap-desktop/src-tauri/target/
+crates/acap-desktop/src-tauri/gen/schemas/
 
 # Language SDK build/runtime artifacts
 __pycache__/
