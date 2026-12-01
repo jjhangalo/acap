@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/acap-core", "crates/acap-cli", "crates/acap-ffi"]
+members = ["crates/acap-core", "crates/acap-cli", "crates/acap-ffi", "crates/acap-desktop-core"]
+exclude = ["crates/acap-desktop/src-tauri"]
 resolver = "2"
 
 [workspace.package]
