@@ -1,10 +1,12 @@
-//! Human-readable terminal report formatters for `acap verify` and `acap inspect`.
+//! Human-readable terminal report formatters for `acap verify`, `acap inspect`,
+//! `acap distributor inspect-license`, `acap export-print`, and `acap template`.
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
 use acap_core::{
-    AdvisorySeverity, ClockStatus, EnvelopeBundle, StalenessTier, VerificationResult,
-    VerificationStatus,
+    AdvisorySeverity, ClockStatus, EnvelopeBundle, LicenseMode, OpticalReadabilityReport,
+    SdkLicensePayload, StalenessTier, VerificationResult, VerificationStatus,
+    LICENSE_EXPIRY_WARNING_DAYS,
 };
 
 fn fmt_utc(dt: DateTime<Utc>) -> String {
@@ -205,6 +207,26 @@ pub fn format_verification_report(result: &VerificationResult) -> String {
             if let Some(pred) = att.predecessor_manifest_hash {
                 out.push_str(&format!("  Predecessor Hash  : {}\n", hex::encode(pred)));
             }
+            if let Some(cp) = att
+                .context_claims
+                .get("company_profile")
+                .and_then(|v| v.as_object())
+            {
+                if let Some(trade) = cp.get("trade_name").and_then(|v| v.as_str()) {
+                    out.push_str(&format!("  Trade Name        : {trade}\n"));
+                }
+                if let Some(branch) = cp.get("branch_name").and_then(|v| v.as_str()) {
+                    out.push_str(&format!("  Branch            : {branch}\n"));
+                }
+            }
+            if let Some(agt_url) = att
+                .context_claims
+                .get("fiscal_links")
+                .and_then(|v| v.get("agt_portal_url"))
+                .and_then(|v| v.as_str())
+            {
+                out.push_str(&format!("  AGT Fiscal URL    : {agt_url}\n"));
+            }
         }
     }
 
@@ -359,5 +381,116 @@ pub fn format_inspect_report(bundle: &EnvelopeBundle) -> String {
         }
     }
 
+    out
+}
+
+/// Formats a human-readable report for `acap distributor inspect-license`.
+pub fn format_license_report(
+    payload: &SdkLicensePayload,
+    signature_verified: bool,
+    distributor_kid: Option<&str>,
+    now: DateTime<Utc>,
+) -> String {
+    let mut out = String::new();
+    let header_status = if signature_verified {
+        "VERIFIED (Ed25519 signature valid)"
+    } else {
+        "UNVERIFIED DIAGNOSTIC VIEW (pass --distributor-pubkey to verify signature)"
+    };
+    out.push_str(&format!(
+        "================================================================================\n\
+         ACAP SDK LICENSE INSPECTION — {header_status}\n\
+         ================================================================================\n"
+    ));
+
+    let mode_str = match payload.license_mode {
+        LicenseMode::Enterprise => "enterprise",
+        LicenseMode::OemPartner => "oem_partner",
+    };
+
+    let validity_status = if now > payload.expires_at {
+        "EXPIRED (signing blocked; verify/inspect/export-print remain unlocked)".to_string()
+    } else if now < payload.issued_at {
+        "NOT_YET_VALID".to_string()
+    } else {
+        let remaining = payload.expires_at - now;
+        let rem_days = remaining.num_days().max(0);
+        if remaining <= Duration::days(LICENSE_EXPIRY_WARNING_DAYS) {
+            format!("ACTIVE — EXPIRING SOON ({rem_days} day(s) remaining)")
+        } else {
+            format!("ACTIVE ({rem_days} day(s) remaining)")
+        }
+    };
+
+    out.push_str(&format!("  Version         : {}\n", payload.version));
+    out.push_str(&format!("  License ID      : {}\n", payload.license_id));
+    out.push_str(&format!("  Licensee        : {}\n", payload.licensee_name));
+    out.push_str(&format!("  Mode            : {mode_str}\n"));
+    out.push_str(&format!("  Tier            : {}\n", payload.tier));
+    out.push_str(&format!(
+        "  Allowed Orgs    : {}\n",
+        payload.allowed_org_ids.join(", ")
+    ));
+    out.push_str(&format!(
+        "  Features        : {}\n",
+        if payload.features.is_empty() {
+            "(none)".to_string()
+        } else {
+            payload.features.join(", ")
+        }
+    ));
+    out.push_str(&format!(
+        "  Max Monthly     : {}\n",
+        match payload.max_monthly_signatures {
+            Some(max) => max.to_string(),
+            None => "unlimited".to_string(),
+        }
+    ));
+    out.push_str(&format!(
+        "  Issued At       : {}\n",
+        fmt_utc(payload.issued_at)
+    ));
+    out.push_str(&format!(
+        "  Expires At      : {}\n",
+        fmt_utc(payload.expires_at)
+    ));
+    out.push_str(&format!(
+        "  Distributor KID : {}\n",
+        distributor_kid.unwrap_or("<unspecified>")
+    ));
+    out.push_str(&format!("  Signature       : {}\n", if signature_verified { "VERIFIED" } else { "UNVERIFIED" }));
+    out.push_str(&format!("  Status          : {validity_status}\n"));
+
+    out
+}
+
+/// Formats the Pre-Flight Optical Readability Guard summary lines shared by
+/// `acap export-print` and `acap template validate`.
+pub fn format_optical_readability_lines(report: &OpticalReadabilityReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "  Module Size    : {:.3} mm (min {:.2} mm, recommended >= {:.1} mm)\n",
+        report.module_size_mm, report.min_module_size_mm, report.recommended_size_mm
+    ));
+    if report.logo_area_ratio > 0.0 {
+        out.push_str(&format!(
+            "  Center Logo    : {:.1}% QR matrix area\n",
+            report.logo_area_ratio * 100.0
+        ));
+    }
+    out.push_str(&format!(
+        "  300 DPI Sim    : {}x{} px (round-trip: {})\n",
+        report.simulated_300dpi_px,
+        report.simulated_300dpi_px,
+        if report.decoded_roundtrip_ok {
+            "OK"
+        } else {
+            "FAIL"
+        }
+    ));
+    out.push_str(&format!(
+        "  Optical Guard  : Pre-Flight: {}\n",
+        if report.passed { "PASS" } else { "FAIL" }
+    ));
     out
 }

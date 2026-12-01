@@ -53,7 +53,7 @@ fn run_sync(args: StoreSyncArgs) -> Result<()> {
 
     let now = truncate_to_whole_seconds(Utc::now());
     let report = local_store
-        .sync_from_lan_dir(&args.lan, now)
+        .sync_workspace_from_lan_dir(&args.lan, args.local_org.as_deref(), now)
         .with_context(|| {
             format!(
                 "failed to sync local store '{}' with LAN store '{}'",
@@ -73,6 +73,9 @@ fn run_sync(args: StoreSyncArgs) -> Result<()> {
     println!("  Pushed To LAN    : {}", report.pushed_to_lan);
     println!("  Skipped Invalid  : {}", report.skipped_invalid);
     println!("  Total Local Recs : {}", report.total_local_records);
+    println!("  Templates Pulled : {}", report.templates_pulled);
+    println!("  Templates Pushed : {}", report.templates_pushed);
+    println!("  Profile Updated  : {}", report.profile_updated);
 
     if let Some(ref org_id) = args.local_org {
         let hashes = local_store.list_record_hashes()?;
