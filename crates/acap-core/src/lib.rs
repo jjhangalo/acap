@@ -36,8 +36,18 @@ pub use model::{
     VerificationSource, VerificationStatus, ENGINE_VERSION, MAX_CRITICAL_FIELDS_CBOR_BYTES,
     PROTOCOL_VERSION,
 };
-pub use pdf::{create_sample_pdf, PrintStampCaption};
-pub use qr::{format_short_code, QrPrintArtifact};
+pub use pdf::{
+    create_sample_invoice_pdf_with_agt_qr, create_sample_pdf, detect_existing_page_qrs,
+    extract_agt_portal_url, stamp_pdf_with_options, DetectedPageQr, PageSelection,
+    PrintStampCaption, QrAnchor, QrPlacement, StampPdfOptions, DEFAULT_ANCHOR_MARGIN_MM,
+    PT_PER_MM, QR_COLLISION_MARGIN_MM,
+};
+pub use qr::{
+    decode_all_qr_texts_from_image, encode_print_qr_with_style, format_short_code,
+    normalize_and_validate_company_logo, OpticalReadabilityReport, QrCaptionMode, QrPrintArtifact,
+    QrVisualStyle, MAX_COMPANY_LOGO_PNG_BYTES, MAX_LOGO_AREA_RATIO, MIN_MODULE_SIZE_MM,
+    RECOMMENDED_LOGO_AREA_RATIO, RECOMMENDED_MODULE_SIZE_MM,
+};
 pub use store::{
     GenerationStore, MandateRepository, StoreResolution, SyncReport, SyncState, TrustFloor,
     TrustFloorStore,

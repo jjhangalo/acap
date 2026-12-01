@@ -821,3 +821,718 @@ fn test_stamp_pdf_for_print_indirect_contents_array() {
     assert!(rendered.contains("/ACAPQr Do"));
     assert!(rendered.contains(&caption.short_code));
 }
+
+
+// ===========================================================================
+// Milestone 2A (v1.6): Compact QR, Center Logo, Pre-Flight Guard, Free PDF
+// Placement, Rotated Pages & Angolan AGT Fiscal QR Coexistence Tests
+// ===========================================================================
+
+use acap_core::pdf::{
+    create_sample_invoice_pdf_with_agt_qr, detect_existing_page_qrs, extract_agt_portal_url,
+    stamp_pdf_with_options, PageSelection, QrAnchor, QrPlacement, StampPdfOptions, PT_PER_MM,
+};
+use acap_core::qr::{
+    decode_all_qr_texts_from_image, encode_print_qr_with_style,
+    normalize_and_validate_company_logo, QrCaptionMode, QrVisualStyle, MAX_COMPANY_LOGO_PNG_BYTES,
+    MAX_LOGO_AREA_RATIO, MIN_MODULE_SIZE_MM, RECOMMENDED_LOGO_AREA_RATIO,
+};
+use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+
+fn realistic_v15_print_cose() -> (Vec<u8>, [u8; 32]) {
+    // 196 incompressible bytes -> Version 15 Level-H QR (M=77, M_total=85).
+    let mut payload = Vec::with_capacity(196);
+    payload.extend_from_slice(b"\xD2\x84\x43\xA1");
+    let mut seed: [u8; 32] = Sha256::digest(b"acap-v1.6-integration-print-cose").into();
+    for _ in 0..6 {
+        payload.extend_from_slice(&seed);
+        seed = Sha256::digest(seed).into();
+    }
+    let env_hash: [u8; 32] = Sha256::digest(&payload).into();
+    (payload, env_hash)
+}
+
+fn build_rgba_company_logo_png(width: u32, height: u32) -> Vec<u8> {
+    let mut rgba = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 0]));
+    let mx = width / 8;
+    let my = height / 8;
+    for y in my..(height - my) {
+        for x in mx..(width - mx) {
+            let center_band = x > width / 3 && x < (2 * width) / 3 && y > height / 3 && y < (2 * height) / 3;
+            let px = if center_band {
+                Rgba([210, 45, 35, 255])
+            } else {
+                Rgba([15, 70, 155, 220])
+            };
+            rgba.put_pixel(x, y, px);
+        }
+    }
+    let mut out = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new(&mut out);
+    enc.write_image(rgba.as_raw(), width, height, ExtendedColorType::Rgba8)
+        .unwrap();
+    out
+}
+
+fn create_multipage_sample_pdf(num_pages: u32, rotate: Option<i64>) -> Vec<u8> {
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+
+    let page_w_pt = (210.0 * PT_PER_MM) as f32;
+    let page_h_pt = (297.0 * PT_PER_MM) as f32;
+    let mut kids = Vec::new();
+    for p in 1..=num_pages {
+        let res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            format!("BT /F1 12 Tf 40 780 Td (Page {p} of {num_pages}) Tj ET\n").into_bytes(),
+        ));
+        let mut page_dict = dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), page_w_pt.into(), page_h_pt.into()],
+            "Resources" => res_id,
+            "Contents" => content_id,
+        };
+        if let Some(rot) = rotate {
+            page_dict.set("Rotate", rot);
+        }
+        let page_id = doc.add_object(page_dict);
+        kids.push(page_id.into());
+    }
+
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => num_pages as i64,
+        }),
+    );
+    let cat_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", cat_id);
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn test_v16_qr_caption_modes_and_free_page_placement() {
+    let (print_cose, env_hash) = realistic_v15_print_cose();
+    let style = QrVisualStyle {
+        caption_mode: QrCaptionMode::CompactCode,
+        use_company_logo: false,
+        logo_area_ratio: RECOMMENDED_LOGO_AREA_RATIO,
+        border: true,
+    };
+    let (qr_artifact, report) =
+        encode_print_qr_with_style(&print_cose, &env_hash, &style, 24.0, None)
+            .expect("24 mm V15 QR must pass 2-stage pre-flight");
+    assert!(report.passed);
+    assert!(report.decoded_roundtrip_ok);
+    assert_eq!(report.logo_area_ratio, 0.0);
+
+    let caption = PrintStampCaption {
+        short_code: qr_artifact.short_code.clone(),
+        org_name: "Hangalo Tecnologias Lda".to_string(),
+        author_role: "Sistema de Faturação".to_string(),
+        issued_at_iso: "2026-11-26T16:00:00Z".to_string(),
+    };
+
+    let pdf_3p = create_multipage_sample_pdf(3, None);
+
+    // 1. CompactCode at TopCenter on First page
+    let opts_compact = StampPdfOptions {
+        placement: QrPlacement {
+            page_selection: PageSelection::First,
+            anchor: QrAnchor::TopCenter,
+            x_mm: None,
+            y_mm: None,
+            size_mm: 24.0,
+        },
+        style: style.clone(),
+        prevent_qr_collision: true,
+    };
+    let stamped_compact =
+        stamp_pdf_with_options(&pdf_3p, &qr_artifact.png_bytes, &caption, &opts_compact)
+            .expect("CompactCode TopCenter stamping must succeed");
+    let doc_c = Document::load_mem(&stamped_compact).unwrap();
+    let pages_c = doc_c.get_pages();
+    let p1_txt = String::from_utf8_lossy(&doc_c.get_page_content(pages_c[&1])).into_owned();
+    let p2_txt = String::from_utf8_lossy(&doc_c.get_page_content(pages_c[&2])).into_owned();
+    assert!(p1_txt.contains("/ACAPQr Do"));
+    assert!(p1_txt.contains(&caption.short_code));
+    assert!(
+        !p1_txt.contains("ACAP VERIFICACAO IMPRESSA"),
+        "CompactCode must not render expanded banner header"
+    );
+    assert!(!p2_txt.contains("/ACAPQr Do"));
+
+    // Verify detected bbox on Page 1 matches TopCenter: x = (210-24)/2 = 93 mm, y = 10 mm
+    let qrs_p1 = detect_existing_page_qrs(&stamped_compact, 1).unwrap();
+    assert_eq!(qrs_p1.len(), 1);
+    assert!(qrs_p1[0].is_acap);
+    assert!(!qrs_p1[0].is_agt_candidate);
+    assert!((qrs_p1[0].bbox_mm[0] - 93.0).abs() < 0.5);
+    assert!((qrs_p1[0].bbox_mm[1] - 10.0).abs() < 0.5);
+    assert!((qrs_p1[0].bbox_mm[2] - 24.0).abs() < 0.5);
+    assert!((qrs_p1[0].bbox_mm[3] - 24.0).abs() < 0.5);
+
+    // 2. QrOnly at CustomXy (42.5, 115.0) on Last page (Page 3)
+    let opts_qronly = StampPdfOptions {
+        placement: QrPlacement {
+            page_selection: PageSelection::Last,
+            anchor: QrAnchor::CustomXy,
+            x_mm: Some(42.5),
+            y_mm: Some(115.0),
+            size_mm: 24.0,
+        },
+        style: QrVisualStyle {
+            caption_mode: QrCaptionMode::QrOnly,
+            use_company_logo: false,
+            logo_area_ratio: RECOMMENDED_LOGO_AREA_RATIO,
+            border: false,
+        },
+        prevent_qr_collision: true,
+    };
+    let stamped_qronly =
+        stamp_pdf_with_options(&pdf_3p, &qr_artifact.png_bytes, &caption, &opts_qronly)
+            .expect("QrOnly Last page CustomXy stamping must succeed");
+    let doc_q = Document::load_mem(&stamped_qronly).unwrap();
+    let pages_q = doc_q.get_pages();
+    let p3_txt = String::from_utf8_lossy(&doc_q.get_page_content(pages_q[&3])).into_owned();
+    assert!(p3_txt.contains("/ACAPQr Do"));
+    assert!(
+        !p3_txt.contains(&caption.short_code),
+        "QrOnly must emit zero text lines"
+    );
+    assert!(detect_existing_page_qrs(&stamped_qronly, 1).unwrap().is_empty());
+    let qrs_p3 = detect_existing_page_qrs(&stamped_qronly, 3).unwrap();
+    assert_eq!(qrs_p3.len(), 1);
+    assert!((qrs_p3[0].bbox_mm[0] - 42.5).abs() < 0.5);
+    assert!((qrs_p3[0].bbox_mm[1] - 115.0).abs() < 0.5);
+
+    // 3. ExpandedBanner on All pages
+    let opts_all = StampPdfOptions {
+        placement: QrPlacement {
+            page_selection: PageSelection::All,
+            anchor: QrAnchor::BottomLeft,
+            x_mm: None,
+            y_mm: None,
+            size_mm: 24.0,
+        },
+        style: QrVisualStyle {
+            caption_mode: QrCaptionMode::ExpandedBanner,
+            ..QrVisualStyle::default()
+        },
+        prevent_qr_collision: true,
+    };
+    let stamped_all =
+        stamp_pdf_with_options(&pdf_3p, &qr_artifact.png_bytes, &caption, &opts_all)
+            .expect("ExpandedBanner All pages stamping must succeed");
+    let doc_a = Document::load_mem(&stamped_all).unwrap();
+    for (&page_num, &page_id) in doc_a.get_pages().iter() {
+        let txt = String::from_utf8_lossy(&doc_a.get_page_content(page_id)).into_owned();
+        assert!(txt.contains("/ACAPQr Do"), "page {page_num} missing QR");
+        assert!(
+            txt.contains("ACAP VERIFICACAO IMPRESSA"),
+            "page {page_num} missing expanded banner header"
+        );
+        assert!(txt.contains(&caption.short_code));
+        assert!(txt.contains(&caption.org_name));
+    }
+
+    // 4. PageNumber { page: 2 } and out-of-bounds rejections
+    let opts_p2 = StampPdfOptions {
+        placement: QrPlacement {
+            page_selection: PageSelection::PageNumber { page: 2 },
+            anchor: QrAnchor::TopLeft,
+            x_mm: None,
+            y_mm: None,
+            size_mm: 24.0,
+        },
+        ..StampPdfOptions::default()
+    };
+    let stamped_p2 =
+        stamp_pdf_with_options(&pdf_3p, &qr_artifact.png_bytes, &caption, &opts_p2).unwrap();
+    assert!(detect_existing_page_qrs(&stamped_p2, 1).unwrap().is_empty());
+    assert_eq!(detect_existing_page_qrs(&stamped_p2, 2).unwrap().len(), 1);
+    assert!(detect_existing_page_qrs(&stamped_p2, 3).unwrap().is_empty());
+
+    let opts_oob = StampPdfOptions {
+        placement: QrPlacement {
+            page_selection: PageSelection::First,
+            anchor: QrAnchor::CustomXy,
+            x_mm: Some(195.0), // 195 + 24 = 219 > 210 mm A4 width
+            y_mm: Some(10.0),
+            size_mm: 24.0,
+        },
+        ..StampPdfOptions::default()
+    };
+    assert!(matches!(
+        stamp_pdf_with_options(&pdf_3p, &qr_artifact.png_bytes, &caption, &opts_oob),
+        Err(AcapError::Pdf(_))
+    ));
+
+    // 5. Rotated pages (/Rotate 90, 180, 270) preserve exact visible top-left mm coordinates
+    for rot in [90, 180, 270] {
+        let rot_pdf = create_multipage_sample_pdf(1, Some(rot));
+        let rot_opts = StampPdfOptions {
+            placement: QrPlacement {
+                page_selection: PageSelection::First,
+                anchor: QrAnchor::CustomXy,
+                x_mm: Some(25.0),
+                y_mm: Some(15.0),
+                size_mm: 24.0,
+            },
+            style: QrVisualStyle {
+                caption_mode: QrCaptionMode::CompactCode,
+                ..QrVisualStyle::default()
+            },
+            prevent_qr_collision: true,
+        };
+        let stamped_rot =
+            stamp_pdf_with_options(&rot_pdf, &qr_artifact.png_bytes, &caption, &rot_opts)
+                .unwrap_or_else(|e| panic!("stamping /Rotate {rot} PDF failed: {e}"));
+        let qrs_rot = detect_existing_page_qrs(&stamped_rot, 1).unwrap();
+        assert_eq!(qrs_rot.len(), 1, "/Rotate {rot} QR must be detected");
+        assert!(
+            (qrs_rot[0].bbox_mm[0] - 25.0).abs() < 0.5
+                && (qrs_rot[0].bbox_mm[1] - 15.0).abs() < 0.5
+                && (qrs_rot[0].bbox_mm[2] - 24.0).abs() < 0.5
+                && (qrs_rot[0].bbox_mm[3] - 24.0).abs() < 0.5,
+            "/Rotate {rot} bbox mismatch: {:?}",
+            qrs_rot[0].bbox_mm
+        );
+    }
+}
+
+#[test]
+fn test_v16_center_logo_normalizer_preflight_rgb_pdf_and_limits() {
+    let (print_cose, env_hash) = realistic_v15_print_cose();
+
+    // 1. Normalize oversized transparent RGBA PNG (512x320) -> opaque white PNG <= 32 KiB + SHA-256 hex
+    let raw_rgba = build_rgba_company_logo_png(512, 320);
+    let (norm_png, sha_hex) =
+        normalize_and_validate_company_logo(&raw_rgba, RECOMMENDED_LOGO_AREA_RATIO)
+            .expect("company logo normalization must succeed");
+    assert!(norm_png.len() <= MAX_COMPANY_LOGO_PNG_BYTES);
+    assert_eq!(sha_hex, hex::encode(Sha256::digest(&norm_png)));
+
+    let loaded_norm = image::load_from_memory(&norm_png).unwrap();
+    assert_eq!(loaded_norm.color(), image::ColorType::Rgb8);
+    assert!(loaded_norm.width() <= 256 && loaded_norm.height() <= 256);
+    // Transparent outer corner (0, 0) must be composited onto pure opaque white #FFFFFF.
+    assert_eq!(
+        *loaded_norm.to_rgb8().get_pixel(0, 0),
+        image::Rgb([255, 255, 255])
+    );
+
+    // 2. Encode styled QR with 14% center logo -> passes 300 DPI pre-flight & decodes cleanly
+    let style_ok = QrVisualStyle {
+        caption_mode: QrCaptionMode::CompactCode,
+        use_company_logo: true,
+        logo_area_ratio: RECOMMENDED_LOGO_AREA_RATIO,
+        border: false,
+    };
+    let (qr_rgb, report) =
+        encode_print_qr_with_style(&print_cose, &env_hash, &style_ok, 24.0, Some(&norm_png))
+            .expect("24 mm QR with 14% center logo must pass 300 DPI pre-flight");
+    assert!(report.passed && report.decoded_roundtrip_ok);
+    assert!(report.logo_area_ratio > 0.0 && report.logo_area_ratio <= RECOMMENDED_LOGO_AREA_RATIO);
+
+    let (decoded_cose, _) = decode_print_qr_image(&qr_rgb.png_bytes)
+        .expect("RGB QR with center logo must decode cleanly");
+    assert_eq!(decoded_cose, print_cose);
+
+    // 3. Stamp RGB logo QR onto a PDF and confirm ColorSpace is DeviceRGB and re-detectable
+    let sample_pdf = create_sample_pdf("Fatura Comercial", &["Total: 500.000,00 AOA"]).unwrap();
+    let caption = PrintStampCaption {
+        short_code: qr_rgb.short_code.clone(),
+        org_name: "Hangalo Tecnologias".to_string(),
+        author_role: "Faturação".to_string(),
+        issued_at_iso: "2026-11-26T16:15:00Z".to_string(),
+    };
+    let stamped_rgb = stamp_pdf_with_options(
+        &sample_pdf,
+        &qr_rgb.png_bytes,
+        &caption,
+        &StampPdfOptions::default(),
+    )
+    .expect("stamping RGB center-logo QR onto PDF must succeed");
+    let doc = Document::load_mem(&stamped_rgb).unwrap();
+    let p1 = *doc.get_pages().values().next().unwrap();
+    let res_ref = doc
+        .get_dictionary(p1)
+        .unwrap()
+        .get(b"Resources")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let xobjs = doc
+        .get_dictionary(res_ref)
+        .unwrap()
+        .get(b"XObject")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let qr_ref = xobjs.get(b"ACAPQr").unwrap().as_reference().unwrap();
+    let qr_stream = doc.get_object(qr_ref).unwrap().as_stream().unwrap();
+    assert_eq!(
+        qr_stream.dict.get(b"ColorSpace").unwrap().as_name().unwrap(),
+        b"DeviceRGB"
+    );
+
+    let detected = detect_existing_page_qrs(&stamped_rgb, 1).unwrap();
+    assert_eq!(detected.len(), 1);
+    assert!(detected[0].is_acap);
+    assert_eq!(decode_qr_string(&detected[0].content).unwrap(), print_cose);
+
+    // 4. Reject logo_area_ratio = 0.20 (> 0.16) with QrLogoAreaTooLarge
+    let style_too_big = QrVisualStyle {
+        use_company_logo: true,
+        logo_area_ratio: 0.20,
+        ..QrVisualStyle::default()
+    };
+    let err_logo =
+        encode_print_qr_with_style(&print_cose, &env_hash, &style_too_big, 26.0, Some(&norm_png))
+            .unwrap_err();
+    assert!(
+        matches!(
+            err_logo,
+            AcapError::QrLogoAreaTooLarge { ratio, max }
+            if (ratio - 0.20).abs() < 1e-9 && (max - MAX_LOGO_AREA_RATIO).abs() < 1e-9
+        ),
+        "expected QrLogoAreaTooLarge, got: {err_logo:?}"
+    );
+
+    // 5. Reject too-small physical size (12.0 mm for Version 15) with QrModuleTooSmall
+    let err_small =
+        encode_print_qr_with_style(&print_cose, &env_hash, &QrVisualStyle::default(), 12.0, None)
+            .unwrap_err();
+    assert!(
+        matches!(
+            err_small,
+            AcapError::QrModuleTooSmall {
+                actual_mm,
+                min_mm,
+                recommended_size_mm
+            } if actual_mm < MIN_MODULE_SIZE_MM
+                && (min_mm - MIN_MODULE_SIZE_MM).abs() < 1e-9
+                && recommended_size_mm >= 25.0
+        ),
+        "expected QrModuleTooSmall, got: {err_small:?}"
+    );
+}
+
+#[test]
+fn test_v16_agt_fiscal_qr_coexistence_collision_guard_and_multi_qr_photo() {
+    let agt_url =
+        "https://portaldocontribuinte.minfin.gov.ao/consultar-documento?doc=FT2026/00142&nif=5412093110";
+    let invoice_pdf = create_sample_invoice_pdf_with_agt_qr(
+        "FATURA FT 2026/00142 — EMPRESA EMISSORA LDA",
+        &[
+            "NIF: 5412093110",
+            "Cliente: Hangalo Tecnologias Lda",
+            "Total Geral: 500.000,00 AOA",
+        ],
+        agt_url,
+    )
+    .expect("sample AGT invoice PDF generation must succeed");
+
+    // 1. Detect pre-existing top-right AGT QR and extract its portal URL
+    let existing = detect_existing_page_qrs(&invoice_pdf, 1)
+        .expect("detect_existing_page_qrs must succeed on AGT invoice");
+    assert_eq!(existing.len(), 1);
+    assert!(!existing[0].is_acap);
+    assert!(existing[0].is_agt_candidate);
+    assert_eq!(existing[0].content, agt_url);
+    assert!((existing[0].bbox_mm[0] - 172.0).abs() < 0.5);
+    assert!((existing[0].bbox_mm[1] - 10.0).abs() < 0.5);
+    assert!((existing[0].bbox_mm[2] - 28.0).abs() < 0.5);
+    assert!((existing[0].bbox_mm[3] - 28.0).abs() < 0.5);
+
+    let extracted_url = extract_agt_portal_url(&invoice_pdf).unwrap();
+    assert_eq!(extracted_url.as_deref(), Some(agt_url));
+
+    // Prepare an ACAP QR artifact to stamp onto the AGT invoice
+    let (print_cose, env_hash) = realistic_v15_print_cose();
+    let (acap_qr, _) =
+        encode_print_qr_with_style(&print_cose, &env_hash, &QrVisualStyle::default(), 24.0, None)
+            .unwrap();
+    let caption = PrintStampCaption {
+        short_code: acap_qr.short_code.clone(),
+        org_name: "Empresa Emissora Lda".to_string(),
+        author_role: "Sistema de Faturação".to_string(),
+        issued_at_iso: "2026-11-26T16:20:00Z".to_string(),
+    };
+
+    // 2. Direct overlap (TopRight) must fail with QrCollisionWithExistingCode
+    let opts_overlap = StampPdfOptions {
+        placement: QrPlacement {
+            page_selection: PageSelection::First,
+            anchor: QrAnchor::TopRight,
+            x_mm: None,
+            y_mm: None,
+            size_mm: 24.0,
+        },
+        ..StampPdfOptions::default()
+    };
+    let err_overlap =
+        stamp_pdf_with_options(&invoice_pdf, &acap_qr.png_bytes, &caption, &opts_overlap)
+            .unwrap_err();
+    assert!(
+        matches!(
+            err_overlap,
+            AcapError::QrCollisionWithExistingCode { page: 1, .. }
+        ),
+        "expected QrCollisionWithExistingCode on direct overlap, got: {err_overlap:?}"
+    );
+
+    // 3. Placement within 4.0 mm isolation zone (x = 146.0 + 24.0 = 170.0 -> 2.0 mm gap < 4.0 mm) must fail
+    let opts_too_close = StampPdfOptions {
+        placement: QrPlacement {
+            page_selection: PageSelection::First,
+            anchor: QrAnchor::CustomXy,
+            x_mm: Some(146.0),
+            y_mm: Some(10.0),
+            size_mm: 24.0,
+        },
+        ..StampPdfOptions::default()
+    };
+    let err_close =
+        stamp_pdf_with_options(&invoice_pdf, &acap_qr.png_bytes, &caption, &opts_too_close)
+            .unwrap_err();
+    assert!(
+        matches!(
+            err_close,
+            AcapError::QrCollisionWithExistingCode { page: 1, .. }
+        ),
+        "expected QrCollisionWithExistingCode within 4 mm margin, got: {err_close:?}"
+    );
+
+    // 4. Stamping at TopCenter (recommended v1.6 AGT coexistence layout) succeeds cleanly!
+    let opts_coexist = StampPdfOptions {
+        placement: QrPlacement {
+            page_selection: PageSelection::First,
+            anchor: QrAnchor::TopCenter,
+            x_mm: None,
+            y_mm: None,
+            size_mm: 24.0,
+        },
+        ..StampPdfOptions::default()
+    };
+    let coexisting_pdf =
+        stamp_pdf_with_options(&invoice_pdf, &acap_qr.png_bytes, &caption, &opts_coexist)
+            .expect("TopCenter stamping on AGT invoice must succeed without collision");
+
+    // Both independent QRs (AGT untouched + ACAP stamped) are now detected on Page 1.
+    let both_qrs = detect_existing_page_qrs(&coexisting_pdf, 1).unwrap();
+    assert_eq!(both_qrs.len(), 2);
+    assert!(both_qrs.iter().any(|q| q.is_agt_candidate && q.content == agt_url));
+    assert!(both_qrs.iter().any(|q| q.is_acap && q.content == acap_qr.payload_string));
+
+    // 5. Composite camera photo containing BOTH AGT QR (top-right) and ACAP QR (top-center):
+    //    - decode_all_qr_texts_from_image finds both QRs with distinct normalized boxes
+    //    - decode_print_qr_image ignores the AGT QR and decodes the exact ACAP print_cose bytes
+    let agt_code =
+        qrcode::QrCode::with_error_correction_level(agt_url.as_bytes(), qrcode::EcLevel::M)
+            .unwrap();
+    let agt_mods = agt_code.width() as u32;
+    let agt_px = (agt_mods + 8) * 6;
+    let mut agt_img = GrayImage::from_pixel(agt_px, agt_px, Luma([255u8]));
+    for my in 0..agt_mods {
+        for mx in 0..agt_mods {
+            if agt_code[(mx as usize, my as usize)] == qrcode::Color::Dark {
+                for dy in 0..6 {
+                    for dx in 0..6 {
+                        agt_img.put_pixel((mx + 4) * 6 + dx, (my + 4) * 6 + dy, Luma([0u8]));
+                    }
+                }
+            }
+        }
+    }
+
+    let acap_img = image::load_from_memory(&acap_qr.png_bytes)
+        .unwrap()
+        .to_luma8();
+    let (aw, ah) = acap_img.dimensions();
+    let canvas_w = aw + agt_px + 240;
+    let canvas_h = ah.max(agt_px) + 160;
+    let mut composite = GrayImage::from_pixel(canvas_w, canvas_h, Luma([245u8]));
+
+    // Paste ACAP QR at top-center-left and AGT QR at top-right (just like a photographed AGT invoice).
+    let acap_x = 60;
+    let acap_y = 60;
+    for y in 0..ah {
+        for x in 0..aw {
+            composite.put_pixel(acap_x + x, acap_y + y, *acap_img.get_pixel(x, y));
+        }
+    }
+    let agt_x = acap_x + aw + 120;
+    let agt_y = 60;
+    for y in 0..agt_px {
+        for x in 0..agt_px {
+            composite.put_pixel(agt_x + x, agt_y + y, *agt_img.get_pixel(x, y));
+        }
+    }
+
+    let mut composite_png = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new(&mut composite_png);
+    enc.write_image(
+        composite.as_raw(),
+        composite.width(),
+        composite.height(),
+        ExtendedColorType::L8,
+    )
+    .unwrap();
+
+    let all_decoded = decode_all_qr_texts_from_image(&composite_png).unwrap();
+    assert_eq!(
+        all_decoded.len(),
+        2,
+        "composite photo must expose both AGT and ACAP QRs"
+    );
+    assert!(all_decoded.iter().any(|(t, _)| t == agt_url));
+    assert!(all_decoded
+        .iter()
+        .any(|(t, _)| t == &acap_qr.payload_string));
+
+    let (decoded_acap, raw_str) = decode_print_qr_image(&composite_png)
+        .expect("decode_print_qr_image must ignore AGT QR and decode AC1: payload");
+    assert_eq!(decoded_acap, print_cose);
+    assert_eq!(raw_str, acap_qr.payload_string);
+
+    // An image containing ONLY the AGT QR must fail cleanly without panicking.
+    let mut agt_only_png = Vec::new();
+    let enc_agt = image::codecs::png::PngEncoder::new(&mut agt_only_png);
+    enc_agt
+        .write_image(
+            agt_img.as_raw(),
+            agt_img.width(),
+            agt_img.height(),
+            ExtendedColorType::L8,
+        )
+        .unwrap();
+    assert!(matches!(
+        decode_print_qr_image(&agt_only_png),
+        Err(AcapError::Qr(ref msg)) if msg.contains("AC1:")
+    ));
+}
+
+#[test]
+fn test_v16_detect_dctdecode_jpeg_and_form_xobject_qrs() {
+    // Verify detect_existing_page_qrs handles JPEG (DCTDecode) Image XObjects AND Form XObjects.
+    let agt_url = "https://quiosqueagt.minfin.gov.ao/fatura/998877";
+    let code =
+        qrcode::QrCode::with_error_correction_level(agt_url.as_bytes(), qrcode::EcLevel::M)
+            .unwrap();
+    let mods = code.width() as u32;
+    let dim = (mods + 8) * 6;
+    let mut gray = GrayImage::from_pixel(dim, dim, Luma([255u8]));
+    for my in 0..mods {
+        for mx in 0..mods {
+            if code[(mx as usize, my as usize)] == qrcode::Color::Dark {
+                for dy in 0..6 {
+                    for dx in 0..6 {
+                        gray.put_pixel((mx + 4) * 6 + dx, (my + 4) * 6 + dy, Luma([0u8]));
+                    }
+                }
+            }
+        }
+    }
+    let mut jpeg_bytes = Vec::new();
+    let mut jenc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 90);
+    jenc.encode(gray.as_raw(), dim, dim, ExtendedColorType::L8)
+        .unwrap();
+
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let jpeg_xobj_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => dim as i64,
+            "Height" => dim as i64,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        },
+        jpeg_bytes,
+    ));
+
+    // Wrap the JPEG QR inside a Form XObject placed at visible (150 mm, 20 mm), size 30 mm.
+    let page_w_pt = 210.0 * PT_PER_MM;
+    let page_h_pt = 297.0 * PT_PER_MM;
+    let qr_pt = 30.0 * PT_PER_MM;
+    let form_res = dictionary! {
+        "XObject" => dictionary! { "JpegQr" => jpeg_xobj_id },
+    };
+    let form_stream_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), (qr_pt as f32).into(), (qr_pt as f32).into()],
+            "Resources" => form_res,
+        },
+        format!("q {qr_pt:.2} 0 0 {qr_pt:.2} 0 0 cm /JpegQr Do Q\n").into_bytes(),
+    ));
+
+    let tx = 150.0 * PT_PER_MM;
+    let ty = page_h_pt - (20.0 + 30.0) * PT_PER_MM;
+    let page_content_id = doc.add_object(Stream::new(
+        dictionary! {},
+        format!("q 1 0 0 1 {tx:.2} {ty:.2} cm /HeaderForm Do Q\n").into_bytes(),
+    ));
+    let page_res_id = doc.add_object(dictionary! {
+        "XObject" => dictionary! { "HeaderForm" => form_stream_id },
+    });
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), (page_w_pt as f32).into(), (page_h_pt as f32).into()],
+        "Resources" => page_res_id,
+        "Contents" => page_content_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let cat_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", cat_id);
+
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes).unwrap();
+
+    let detected = detect_existing_page_qrs(&pdf_bytes, 1).unwrap();
+    assert_eq!(detected.len(), 1);
+    assert!(detected[0].is_agt_candidate);
+    assert_eq!(detected[0].content, agt_url);
+    assert!((detected[0].bbox_mm[0] - 150.0).abs() < 0.5);
+    assert!((detected[0].bbox_mm[1] - 20.0).abs() < 0.5);
+    assert!((detected[0].bbox_mm[2] - 30.0).abs() < 0.5);
+    assert!((detected[0].bbox_mm[3] - 30.0).abs() < 0.5);
+    assert_eq!(
+        extract_agt_portal_url(&pdf_bytes).unwrap().as_deref(),
+        Some(agt_url)
+    );
+}

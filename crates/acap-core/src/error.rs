@@ -60,6 +60,71 @@ pub enum AcapError {
     #[error("store error: {0}")]
     Store(String),
 
+    /// SDK license file (`license.acap`) is missing when signing.
+    #[error("SDK license file (license.acap) is missing")]
+    LicenseMissing,
+
+    /// SDK license file failed cryptographic verification or structural parsing.
+    #[error("invalid SDK license: {0}")]
+    LicenseInvalid(String),
+
+    /// SDK commercial license has expired for signing (verification remains unlocked).
+    #[error("SDK license '{license_id}' expired for signing at {expired_at}")]
+    LicenseExpiredForSigning {
+        license_id: String,
+        expired_at: String,
+    },
+
+    /// SDK commercial license is not yet valid at signing time.
+    #[error("SDK license '{license_id}' is not yet valid (starts at {starts_at})")]
+    LicenseNotYetValid {
+        license_id: String,
+        starts_at: String,
+    },
+
+    /// Organization is not covered by the active SDK license's `allowed_org_ids`.
+    #[error("SDK license '{license_id}' does not authorize organization '{org_id}'")]
+    LicenseOrgNotAuthorized { license_id: String, org_id: String },
+
+    /// Required SDK feature is not enabled in the active commercial license.
+    #[error("SDK license '{license_id}' does not enable required feature '{feature}'")]
+    LicenseFeatureNotEnabled { license_id: String, feature: String },
+
+    /// Requested QR center logo area ratio exceeds the strict Level-H redundancy cap (`0.16`).
+    #[error("QR center logo area ratio ({ratio:.4}) exceeds maximum allowed ({max:.4})")]
+    QrLogoAreaTooLarge { ratio: f64, max: f64 },
+
+    /// Requested physical QR stamp size results in modules smaller than the readable threshold (`0.28 mm`).
+    #[error(
+        "QR module size ({actual_mm:.3} mm) is below minimum readable threshold ({min_mm:.2} mm); recommended minimum stamp size is {recommended_size_mm:.1} mm"
+    )]
+    QrModuleTooSmall {
+        actual_mm: f64,
+        min_mm: f64,
+        recommended_size_mm: f64,
+    },
+
+    /// Stage 2 Pre-Flight Optical Readability Guard failed 300 DPI simulated `rqrr` round-trip decoding.
+    #[error("QR pre-flight optical readability check failed: {reason}")]
+    QrPreFlightUnreadable { reason: String },
+
+    /// Planned ACAP QR placement collides with (or comes within 4 mm of) a pre-existing QR code on the page.
+    #[error(
+        "ACAP QR placement on page {page} collides with an existing QR code at [{:.1}, {:.1}, {:.1}x{:.1}] mm",
+        existing_bbox_mm[0],
+        existing_bbox_mm[1],
+        existing_bbox_mm[2],
+        existing_bbox_mm[3]
+    )]
+    QrCollisionWithExistingCode {
+        page: u32,
+        existing_bbox_mm: [f64; 4],
+    },
+
+    /// Document template (`.acap-tpl`) or company profile validation failed.
+    #[error("template validation error: {0}")]
+    TemplateValidation(String),
+
     /// Underlying filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
