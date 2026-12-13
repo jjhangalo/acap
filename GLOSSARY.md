@@ -4,6 +4,10 @@ Terms used in the desktop UI and in user-facing documents. Definitions only, no 
 
 ## Language
 
+**ACAP**:
+The standalone name of the platform and protocol, originally derived from *Atestação Criptográfica de Autoridade e Proveniência*. Used by itself without an acronym expansion underneath.
+_Avoid_: expanding the acronym in UI titles, subtitles, or product names; AuthorityEnvelope (in user-facing text)
+
 **Assinatura digital**:
 The Ed25519 cryptographic signature sealed in the JUMBF envelope.
 _Avoid_: assinatura manuscrita, desenho à mão
