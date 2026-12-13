@@ -14,7 +14,7 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-lopdf = "0.34"
+lopdf = "0.42"
 qrcode = "0.14"
 rand = "0.8"
 rqrr = "0.9"
