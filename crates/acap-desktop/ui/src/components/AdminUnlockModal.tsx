@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { KeyRound, Lock, ShieldCheck, X } from 'lucide-react';
 import { acapBridge } from '../api/acapBridge';
 import { AcapIpcError } from '../api/types';
+import { useModalDialog } from '../utils/useModalDialog';
 
 export interface AdminUnlockModalProps {
   open: boolean;
@@ -22,8 +23,7 @@ export const AdminUnlockModal: React.FC<AdminUnlockModalProps> = ({
   const [confirmPassphrase, setConfirmPassphrase] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  if (!open) return null;
+  const { ref, handleCancel, handleClick } = useModalDialog(open, onClose);
 
   const isSetupMode = !adminConfigured;
 
@@ -62,8 +62,8 @@ export const AdminUnlockModal: React.FC<AdminUnlockModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+    <dialog ref={ref} className="modal-card" onCancel={handleCancel} onClick={handleClick} aria-label={isSetupMode ? 'Configurar Modo Administrador' : 'Desbloquear Modo Administrador'}>
+      <div>
         <div className="card-header">
           <h3 className="card-header-title">
             {isSetupMode ? <KeyRound size={17} /> : <Lock size={17} />}
@@ -79,8 +79,8 @@ export const AdminUnlockModal: React.FC<AdminUnlockModalProps> = ({
         <form className="card-body" onSubmit={handleSubmit}>
           <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
             {isSetupMode
-              ? 'Defina a credencial administrativa local (v1.6 §8.1 / §9.3) para proteger a edição de templates (.acap-tpl) e do perfil operacional da empresa.'
-              : 'A edição de templates corporativos, posicionamento de QR e perfil operacional exige sessão autenticada de Administrador da Organização.'}
+              ? 'Defina a credencial administrativa local (v1.6 §8.1 / §9.3) para proteger a edição de modelos (.acap-tpl) e do perfil operacional da empresa.'
+              : 'A edição de modelos corporativos, posicionamento de QR e perfil operacional exige sessão autenticada de Administrador da Organização.'}
           </p>
 
           {!acapBridge.isNative() && !isSetupMode && (
@@ -144,6 +144,6 @@ export const AdminUnlockModal: React.FC<AdminUnlockModalProps> = ({
           </div>
         </form>
       </div>
-    </div>
+    </dialog>
   );
 };

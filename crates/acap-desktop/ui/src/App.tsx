@@ -48,7 +48,7 @@ const NAV_ITEMS: {
   },
   {
     id: 'studio',
-    title: 'Templates & Estúdio QR',
+    title: 'Modelos & Estúdio QR',
     desc: '.acap-tpl + Drag-and-Drop',
     topbarSub: 'Posicionamento seguro com zona AGT (+4 mm) e Pre-Flight Optical Guard',
     icon: LayoutTemplate,
@@ -200,7 +200,7 @@ export const App: React.FC = () => {
             </span>
           </div>
           <div className="status-pill-row">
-            <span>Templates · Registos</span>
+            <span>Modelos · Registos</span>
             <span className="mono" style={{ color: '#cbd5e1', fontSize: 11 }}>
               {workspace ? `${workspace.templates_count} tpl · ${workspace.records_count} reg` : '—'}
             </span>

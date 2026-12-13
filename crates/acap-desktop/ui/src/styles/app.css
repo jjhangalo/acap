@@ -1133,26 +1133,30 @@ body,
 
 /* ==================== MODAL & WEBCAM ==================== */
 
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(15, 23, 42, 0.58);
-  backdrop-filter: blur(2px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 100;
-  padding: 20px;
+dialog.modal-card {
+  border: none;
+  padding: 0;
+  background: transparent;
 }
-
-.modal-card {
-  width: 100%;
-  max-width: 480px;
+dialog.modal-card[open] {
+  width: min(480px, calc(100vw - 40px));
   background: var(--bg-surface);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   border: 1px solid var(--border-default);
   overflow: hidden;
+}
+dialog.modal-card:modal {
+  overscroll-behavior: contain;
+}
+dialog.modal-card::backdrop {
+  background: rgba(15, 23, 42, 0.58);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+dialog.modal-card-wide[open] {
+  width: min(560px, calc(100vw - 40px));
 }
 
 .webcam-viewfinder {
