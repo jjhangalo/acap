@@ -1,5 +1,5 @@
 //! Unified ACAP Compliance Engine: signing, print export/stamping, inspection, and verification
-//! across digital PDF envelopes (v1.0) and printed QR captures (v1.2, v1.3, v1.4, v1.5).
+//! across digital PDF envelopes (v1.0) and printed QR captures (v1.2 through v1.6).
 
 use std::collections::BTreeMap;
 
@@ -14,6 +14,7 @@ use crate::crypto::{
 };
 use crate::error::{AcapError, Result};
 use crate::jumbf;
+use crate::license;
 use crate::model::{
     Advisory, AdvisorySeverity, AuditTrail, AuthorSignatureCheck, ClockStatus,
     CorporateAuthorityCheck, DocumentInfo, EnvelopeBundle, FileAttestationPayload,
@@ -22,13 +23,17 @@ use crate::model::{
     TrustBundlePayload, TrustDataReport, VerificationChecks, VerificationResult,
     VerificationSource, VerificationStatus, ENGINE_VERSION, PROTOCOL_VERSION,
 };
-use crate::pdf::{self, PrintStampCaption};
-use crate::qr::{self, QrPrintArtifact};
-use crate::store::{GenerationStore, MandateRepository, StoreResolution};
+use crate::pdf::{self, PrintStampCaption, StampPdfOptions};
+use crate::qr::{self, OpticalReadabilityReport, QrPrintArtifact, QrVisualStyle};
+use crate::store::{
+    resolve_print_projection_from_backend, GenerationStore, GenerationStoreBackend,
+    MandateRepository, StoreResolution, TrustFloorStore,
+};
+use crate::template::CompanyProfile;
 
 /// Input parameters for signing a document via [`sign`].
 pub struct SignRequest<'a> {
-    /// Original document bytes (Milestone 1 supports PDF).
+    /// Original document bytes (Milestone 1/2 supports PDF).
     pub document_bytes: &'a [u8],
     /// 32-byte Ed25519 secret key of the authorized signer (never retained beyond this call).
     pub author_private_key: &'a [u8; 32],
@@ -36,7 +41,8 @@ pub struct SignRequest<'a> {
     pub mandate_cose: &'a [u8],
     /// Raw `.acap-tb` `COSE_Sign1` trust bundle bytes.
     pub trust_bundle_cose: &'a [u8],
-    /// Optional distributor Ed25519 public key to cryptographically verify `trust_bundle_cose`.
+    /// Optional distributor Ed25519 public key to cryptographically verify `trust_bundle_cose`
+    /// and `sdk_license_cose`.
     pub distributor_pubkey: Option<&'a [u8; 32]>,
     /// Optional contextual claims (e.g. `environmental_snapshot.capture_device_uuid`).
     pub context_claims: BTreeMap<String, serde_json::Value>,
@@ -46,8 +52,25 @@ pub struct SignRequest<'a> {
     pub predecessor_manifest_hash: Option<[u8; 32]>,
     /// Optional declared MIME format override (defaults to detected `"application/pdf"`).
     pub format_override: Option<String>,
-    /// Optional `GenerationStore` where the signed record is persisted immediately (v1.4 §3).
+    /// Optional filesystem `GenerationStore` where the signed record is persisted immediately (v1.4 §3).
     pub store: Option<&'a GenerationStore>,
+    /// Optional pluggable [`GenerationStoreBackend`] (SQL/S3/custom ERP adapter, v1.6 §4.3).
+    pub store_backend: Option<&'a dyn GenerationStoreBackend>,
+    /// Optional persistent `TrustFloorStore` enforcing anti-rollback (`trust_floor.json`).
+    /// When `None` and `store` is `Some(s)`, defaults automatically to `s.trust_floor_store()`.
+    pub trust_floor: Option<&'a TrustFloorStore>,
+    /// Optional `license.acap` `COSE_Sign1` bytes enforcing SDK commercial authorization (v1.6 §3).
+    pub sdk_license_cose: Option<&'a [u8]>,
+    /// When `true`, requires a valid `sdk_license_cose` verified against `distributor_pubkey`.
+    pub require_sdk_license: bool,
+    /// Commercial SDK feature flags required by this signing call (e.g. `"pdf_sign"`, `"service_mandates"`).
+    pub requested_features: &'a [&'a str],
+    /// Optional operational [`CompanyProfile`] whose metadata (excluding `png_base64`) is injected
+    /// into `context_claims.company_profile` (v1.6 §8.2).
+    pub company_profile: Option<&'a CompanyProfile>,
+    /// When `true`, scans input PDF for a pre-existing Angolan AGT fiscal QR code and records
+    /// `context_claims.fiscal_links.agt_portal_url` (v1.6 §7.2).
+    pub detect_agt_qr: bool,
     /// Clock provider enforcing active clock governance and staleness policy.
     pub clock: &'a dyn ClockProvider,
 }
@@ -67,10 +90,13 @@ pub struct SignOutput {
     pub trust_data: TrustDataReport,
     /// Clock governance state at signing time.
     pub clock_status: ClockStatus,
-    /// Non-blocking operational advisories (e.g., short-notice or medium staleness warnings).
+    /// Non-blocking operational advisories (e.g., short-notice/medium staleness or license expiry warnings).
     pub advisories: Vec<Advisory>,
     /// Deterministic CBOR byte length of `critical_fields` (guaranteed `<= 256`).
     pub critical_fields_cbor_bytes: usize,
+    /// Canonical deterministic CBOR bytes of [`GenerationRecord`] (with `bstr` COSE blobs),
+    /// returned unconditionally so ERPs can persist it in the same ACID database transaction (v1.6 §4.3).
+    pub generation_record_cbor: Vec<u8>,
 }
 
 /// Input parameters for verifying a digital PDF or captured printed image via [`verify`],
@@ -86,12 +112,27 @@ pub struct VerifyRequest<'a> {
     pub expected_context: BTreeMap<String, serde_json::Value>,
     /// Optional local organization ID enabling v1.4 §4.2 internal vs external QR classification.
     pub local_org_id: Option<&'a str>,
-    /// Optional `GenerationStore` used to resolve printed QR `envelope_sha256` records.
+    /// Optional filesystem `GenerationStore` used to resolve printed QR `envelope_sha256` records.
     pub store: Option<&'a GenerationStore>,
+    /// Optional pluggable [`GenerationStoreBackend`] used to resolve printed QR `envelope_sha256` records (v1.6 §4.3).
+    pub store_backend: Option<&'a dyn GenerationStoreBackend>,
+    /// Optional persistent `TrustFloorStore` enforcing anti-rollback (`trust_floor.json`).
+    /// When `None` and `store` is `Some(s)`, defaults automatically to `s.trust_floor_store()`.
+    pub trust_floor: Option<&'a TrustFloorStore>,
     /// Optional local `MandateRepository` containing imported `.acap-mnd` files (v1.3 §3.1).
     pub mandate_repo: Option<&'a MandateRepository>,
     /// Clock provider for freshness and clock-status reporting (never blocks verification).
     pub clock: &'a dyn ClockProvider,
+}
+
+fn resolve_trust_floor(
+    explicit_floor: Option<&TrustFloorStore>,
+    store: Option<&GenerationStore>,
+) -> Option<TrustFloorStore> {
+    match explicit_floor {
+        Some(tf) => Some(tf.clone()),
+        None => store.map(GenerationStore::trust_floor_store),
+    }
 }
 
 /// Signs a PDF document, unconditionally embedding `mandate_cose`, `attestation_cose`, and
@@ -103,15 +144,55 @@ pub fn sign(req: &SignRequest<'_>) -> Result<SignOutput> {
         None => inspect_trust_bundle_unverified(req.trust_bundle_cose)?,
     };
 
-    // 2. Enforce clock governance & asymmetric staleness policy (may block sign())
+    // 2. Enforce persistent anti-rollback floor BEFORE staleness/clock checks so downgraded
+    //    bundles always fail with TrustBundleRollbackRejected. Never advance floor from an
+    //    unverified bundle (`distributor_pubkey == None`) to prevent floor-poisoning DoS.
+    let effective_floor = resolve_trust_floor(req.trust_floor, req.store);
+    if let Some(ref floor) = effective_floor {
+        floor.check_against_floor(&trust_bundle)?;
+    }
+
+    // 3. Enforce clock governance & asymmetric staleness policy (may block sign())
     let (signed_at, trust_data, clock_status) =
         clock::check_signing_policy(req.clock, &trust_bundle)?;
+
+    if req.distributor_pubkey.is_some() {
+        if let Some(ref floor) = effective_floor {
+            floor.check_and_advance(&trust_bundle, signed_at)?;
+        }
+    }
 
     let mut advisories = Vec::new();
     collect_trust_and_clock_advisories(&trust_data, clock_status, &mut advisories);
 
-    // 3. Validate corporate mandate against trust bundle
+    // 3b. Cryptographically verify commercial SDK license (v1.6 §3) when required or provided.
+    let verified_sdk_license = if req.require_sdk_license || req.sdk_license_cose.is_some() {
+        let license_cose = req.sdk_license_cose.ok_or(AcapError::LicenseMissing)?;
+        let dist_pub = req.distributor_pubkey.ok_or_else(|| {
+            AcapError::LicenseInvalid(
+                "distributor_pubkey is required to cryptographically verify license.acap".into(),
+            )
+        })?;
+        let (lic_payload, _) = license::verify_sdk_license(license_cose, dist_pub)?;
+        Some(lic_payload)
+    } else {
+        None
+    };
+
+    // 4. Validate corporate mandate against trust bundle
     let (mandate, org) = verify_mandate(req.mandate_cose, &trust_bundle)?;
+
+    // 4b. Enforce SDK commercial license validity window, org authorization, and required features
+    if let Some(ref lic_payload) = verified_sdk_license {
+        if let Some(lic_adv) = license::validate_license_for_signing(
+            lic_payload,
+            &org.org_id,
+            signed_at,
+            req.requested_features,
+        )? {
+            advisories.push(lic_adv);
+        }
+    }
 
     if signed_at > mandate.expires_at {
         return Err(AcapError::InvalidMandate(format!(
@@ -195,6 +276,39 @@ pub fn sign(req: &SignRequest<'_>) -> Result<SignOutput> {
         );
     }
 
+    // 5b. Inject validated CompanyProfile operational claims (excluding png_base64, v1.6 §8.2)
+    if let Some(profile) = req.company_profile {
+        profile.validate()?;
+        if profile.org_id != org.org_id {
+            return Err(AcapError::TemplateValidation(format!(
+                "company_profile org_id '{}' does not match signing organization '{}'",
+                profile.org_id, org.org_id
+            )));
+        }
+        context_claims.insert(
+            "company_profile".to_string(),
+            profile.to_context_claims_value(),
+        );
+    }
+
+    // 5c. Optional Angolan AGT fiscal QR coexistence URL capture (v1.6 §7.2)
+    if req.detect_agt_qr {
+        if let Some(agt_url) = pdf::extract_agt_portal_url(req.document_bytes)? {
+            let fiscal_entry = context_claims
+                .entry("fiscal_links".to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            let fiscal_obj = fiscal_entry.as_object_mut().ok_or_else(|| {
+                AcapError::InvalidFormat(
+                    "context_claims.fiscal_links must be a JSON object".into(),
+                )
+            })?;
+            fiscal_obj.insert(
+                "agt_portal_url".to_string(),
+                serde_json::Value::String(agt_url),
+            );
+        }
+    }
+
     // 6. Enforce strict <= 256-byte deterministic CBOR cap on critical_fields (v1.4 §2.1 & v1.5)
     let (_, critical_fields_cbor_bytes) = encode_and_validate_critical_fields(&critical_fields)?;
 
@@ -249,21 +363,27 @@ pub fn sign(req: &SignRequest<'_>) -> Result<SignOutput> {
             jumbf::pack_jumbf(&bundle)
         })?;
 
-    // 8. Extract finalized COSE blobs and optionally persist record into GenerationStore
+    // 8. Extract finalized COSE blobs, build canonical GenerationRecord CBOR unconditionally (v1.6 §4.3),
+    //    and optionally persist record into GenerationStore and/or pluggable GenerationStoreBackend.
     let final_bundle = jumbf::unpack_jumbf(&final_jumbf)?;
     let envelope_sha256 = sha256(&final_bundle.attestation_cose);
     let short_code = qr::format_short_code(&envelope_sha256);
 
+    let record = GenerationRecord {
+        envelope_sha256,
+        org_id: org.org_id.clone(),
+        recorded_at: signed_at,
+        mandate_cose: final_bundle.mandate_cose,
+        attestation_cose: final_bundle.attestation_cose,
+        print_cose: final_bundle.print_cose,
+    };
+    let generation_record_cbor = to_deterministic_cbor(&record)?;
+
     if let Some(store) = req.store {
-        let record = GenerationRecord {
-            envelope_sha256,
-            org_id: org.org_id.clone(),
-            recorded_at: signed_at,
-            mandate_cose: final_bundle.mandate_cose,
-            attestation_cose: final_bundle.attestation_cose,
-            print_cose: final_bundle.print_cose,
-        };
         store.put(&record)?;
+    }
+    if let Some(backend) = req.store_backend {
+        backend.put_record(&envelope_sha256, &generation_record_cbor)?;
     }
 
     Ok(SignOutput {
@@ -275,11 +395,12 @@ pub fn sign(req: &SignRequest<'_>) -> Result<SignOutput> {
         clock_status,
         advisories,
         critical_fields_cbor_bytes,
+        generation_record_cbor,
     })
 }
 
 /// Pure extraction of the printed QR artifact from an archival signed PDF — requires ZERO
-/// private keys and performs no new cryptographic signing (v1.2 §3.1 & §7.2).
+/// private keys, ZERO `license.acap`, and performs no new cryptographic signing (v1.2 §3.1 & §7.2).
 pub fn export_print_code(
     signed_pdf_bytes: &[u8],
     _channel: PrintChannel,
@@ -301,8 +422,39 @@ pub fn export_print_code(
     qr::encode_print_qr(&bundle.print_cose, &envelope_sha256)
 }
 
+/// Pure extraction of a v1.6 styled print QR artifact (optional center company logo + mandatory
+/// 2-stage Pre-Flight Optical Readability Guard) — requires ZERO private keys and ZERO `license.acap`.
+pub fn export_print_code_with_style(
+    signed_pdf_bytes: &[u8],
+    style: &QrVisualStyle,
+    size_mm: f64,
+    center_logo_png: Option<&[u8]>,
+) -> Result<(QrPrintArtifact, OpticalReadabilityReport)> {
+    let extracted = pdf::extract_jumbf(signed_pdf_bytes)?;
+    let bundle = jumbf::unpack_jumbf(&extracted.jumbf_bytes)?;
+    let envelope_sha256 = sha256(&bundle.attestation_cose);
+
+    let peeked = peek_cose_sign1(&bundle.print_cose)?;
+    let projection = decode_print_projection_cbor(&peeked.payload)?;
+    if projection.envelope_sha256 != envelope_sha256 {
+        return Err(AcapError::InvalidFormat(
+            "embedded print_projection envelope_sha256 does not match SHA-256(attestation_cose)"
+                .into(),
+        ));
+    }
+
+    qr::encode_print_qr_with_style(
+        &bundle.print_cose,
+        &envelope_sha256,
+        style,
+        size_mm,
+        center_logo_png,
+    )
+}
+
 /// Produces a derivative print-ready Stamped PDF with the QR code, manual short code
-/// (`ACAP-XXXX-XXXX`), and issuer/author caption overlaid on Page 1 — requires ZERO private keys (v1.5 §2).
+/// (`ACAP-XXXX-XXXX`), and issuer/author caption overlaid on Page 1 — requires ZERO private keys
+/// and ZERO `license.acap` (v1.5 §2).
 pub fn stamp_pdf_for_print(signed_pdf_bytes: &[u8]) -> Result<(Vec<u8>, QrPrintArtifact)> {
     let extracted = pdf::extract_jumbf(signed_pdf_bytes)?;
     let bundle = jumbf::unpack_jumbf(&extracted.jumbf_bytes)?;
@@ -328,6 +480,48 @@ pub fn stamp_pdf_for_print(signed_pdf_bytes: &[u8]) -> Result<(Vec<u8>, QrPrintA
     };
     let stamped_pdf = pdf::stamp_pdf_for_print(signed_pdf_bytes, &qr_artifact.png_bytes, &caption)?;
     Ok((stamped_pdf, qr_artifact))
+}
+
+/// Produces a derivative print-ready Stamped PDF using v1.6 free placement, caption mode,
+/// optional center company logo, 2-stage Pre-Flight Optical Readability Guard, and AGT QR
+/// collision protection — requires ZERO private keys and ZERO `license.acap` (v1.6 §5 & §7).
+pub fn stamp_pdf_for_print_with_options(
+    signed_pdf_bytes: &[u8],
+    options: &StampPdfOptions,
+    center_logo_png: Option<&[u8]>,
+) -> Result<(Vec<u8>, QrPrintArtifact, OpticalReadabilityReport)> {
+    let extracted = pdf::extract_jumbf(signed_pdf_bytes)?;
+    let bundle = jumbf::unpack_jumbf(&extracted.jumbf_bytes)?;
+    let envelope_sha256 = sha256(&bundle.attestation_cose);
+
+    let peeked = peek_cose_sign1(&bundle.print_cose)?;
+    let projection = decode_print_projection_cbor(&peeked.payload)?;
+    if projection.envelope_sha256 != envelope_sha256 {
+        return Err(AcapError::InvalidFormat(
+            "embedded print_projection envelope_sha256 does not match SHA-256(attestation_cose)"
+                .into(),
+        ));
+    }
+
+    let (qr_artifact, report) = qr::encode_print_qr_with_style(
+        &bundle.print_cose,
+        &envelope_sha256,
+        &options.style,
+        options.placement.size_mm,
+        center_logo_png,
+    )?;
+
+    let caption = PrintStampCaption {
+        short_code: qr_artifact.short_code.clone(),
+        org_name: projection.org_name,
+        author_role: projection.author_role,
+        issued_at_iso: projection
+            .issued_at
+            .to_rfc3339_opts(SecondsFormat::Secs, true),
+    };
+    let stamped_pdf =
+        pdf::stamp_pdf_with_options(signed_pdf_bytes, &qr_artifact.png_bytes, &caption, options)?;
+    Ok((stamped_pdf, qr_artifact, report))
 }
 
 /// Diagnostic metadata inspection without strict cryptographic verification (v1.0 §8).
@@ -393,10 +587,13 @@ pub fn verify(req: &VerifyRequest<'_>) -> Result<VerificationResult> {
 
 /// Verifies a digital PDF document containing an embedded JUMBF `AuthorityEnvelope` (v1.0 & v1.3).
 pub fn verify_digital(req: &VerifyRequest<'_>) -> Result<VerificationResult> {
-    // 1. Authenticate trust bundle against pinned Hangalo distributor public key
+    // 1. Authenticate trust bundle against pinned Hangalo distributor public key & enforce anti-rollback floor
     let (trust_bundle, _) = verify_trust_bundle(req.trust_bundle_cose, req.distributor_pubkey)?;
     let (verified_at, trust_data, clock_status) =
         clock::check_verification_policy(req.clock, &trust_bundle);
+    if let Some(floor) = resolve_trust_floor(req.trust_floor, req.store) {
+        floor.check_and_advance(&trust_bundle, verified_at)?;
+    }
 
     let mut advisories = Vec::new();
     collect_trust_and_clock_advisories(&trust_data, clock_status, &mut advisories);
@@ -856,10 +1053,13 @@ pub fn verify_digital(req: &VerifyRequest<'_>) -> Result<VerificationResult> {
 
 /// Verifies a captured image (PNG/JPEG photo or scan) of a printed ACAP QR code (v1.2, v1.3, v1.4).
 pub fn verify_printed_image(req: &VerifyRequest<'_>) -> Result<VerificationResult> {
-    // 1. Authenticate trust bundle against pinned Hangalo distributor public key
+    // 1. Authenticate trust bundle against pinned Hangalo distributor public key & enforce anti-rollback floor
     let (trust_bundle, _) = verify_trust_bundle(req.trust_bundle_cose, req.distributor_pubkey)?;
     let (verified_at, trust_data, clock_status) =
         clock::check_verification_policy(req.clock, &trust_bundle);
+    if let Some(floor) = resolve_trust_floor(req.trust_floor, req.store) {
+        floor.check_and_advance(&trust_bundle, verified_at)?;
+    }
 
     let mut advisories = Vec::new();
     collect_trust_and_clock_advisories(&trust_data, clock_status, &mut advisories);
@@ -1046,15 +1246,22 @@ pub fn verify_printed_image(req: &VerifyRequest<'_>) -> Result<VerificationResul
         });
     }
 
-    // 6. Execute v1.4 §4.2 4-branch GenerationStore resolution tree
+    // 6. Execute v1.4 §4.2 / v1.6 §4.3 4-branch GenerationStore resolution tree
     let mut index_resolved = false;
     let mut store_tampered = false;
     let mut resolved_mandate: Option<MandatePayload> = None;
     let mut resolved_attestation: Option<FileAttestationPayload> = None;
     let mut computed_store_hash: Option<String> = None;
 
-    if let Some(store) = req.store {
-        match store.resolve_print_projection(&projection, req.local_org_id) {
+    let effective_backend: Option<&dyn GenerationStoreBackend> =
+        match (req.store_backend, req.store) {
+            (Some(b), _) => Some(b),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
+
+    if let Some(backend) = effective_backend {
+        match resolve_print_projection_from_backend(backend, &projection, req.local_org_id) {
             StoreResolution::ExternalOrganization { issuer_org_id } => {
                 advisories.push(Advisory {
                     code: "EXTERNAL_ORGANIZATION".into(),
@@ -1658,6 +1865,7 @@ mod tests {
 
             let trust_bundle_payload = TrustBundlePayload {
                 version: "2026-10-14".into(),
+                sequence: 1,
                 issued_at: t0,
                 organizations: vec![OrganizationRecord {
                     org_id: org_id.clone(),
@@ -1735,6 +1943,13 @@ mod tests {
                 predecessor_manifest_hash: None,
                 format_override: None,
                 store,
+                store_backend: None,
+                trust_floor: None,
+                sdk_license_cose: None,
+                require_sdk_license: false,
+                requested_features: &[],
+                company_profile: None,
+                detect_agt_qr: false,
                 clock: &clock,
             };
             sign(&req).unwrap()
@@ -1779,6 +1994,8 @@ mod tests {
             expected_context: expected_ctx,
             local_org_id: Some(&fx.org_id),
             store: Some(&store),
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -1804,6 +2021,8 @@ mod tests {
             expected_context: wrong_ctx,
             local_org_id: Some(&fx.org_id),
             store: Some(&store),
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -1838,6 +2057,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -1855,6 +2076,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -1873,6 +2096,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -1899,6 +2124,13 @@ mod tests {
             predecessor_manifest_hash: None,
             format_override: None,
             store: None,
+            store_backend: None,
+            trust_floor: None,
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: None,
+            detect_agt_qr: false,
             clock: &clock_400,
         })
         .unwrap_err();
@@ -1915,6 +2147,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &clock_400,
         })
@@ -1942,6 +2176,13 @@ mod tests {
             predecessor_manifest_hash: None,
             format_override: None,
             store: None,
+            store_backend: None,
+            trust_floor: None,
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: None,
+            detect_agt_qr: false,
             clock: &clock_m2m,
         })
         .unwrap();
@@ -1960,6 +2201,13 @@ mod tests {
             predecessor_manifest_hash: None,
             format_override: None,
             store: None,
+            store_backend: None,
+            trust_floor: None,
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: None,
+            detect_agt_qr: false,
             clock: &clock_m2h,
         })
         .unwrap_err();
@@ -1972,6 +2220,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &clock_m2h,
         })
@@ -2009,6 +2259,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2028,6 +2280,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: None,
             store: None,
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2049,6 +2303,13 @@ mod tests {
                 predecessor_manifest_hash: None,
                 format_override: None,
                 store: None,
+                store_backend: None,
+                trust_floor: None,
+                sdk_license_cose: None,
+                require_sdk_license: false,
+                requested_features: &[],
+                company_profile: None,
+                detect_agt_qr: false,
                 clock: &sign_clock,
             })
             .unwrap_err(),
@@ -2074,6 +2335,13 @@ mod tests {
             predecessor_manifest_hash: None,
             format_override: None,
             store: None,
+            store_backend: None,
+            trust_floor: None,
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: None,
+            detect_agt_qr: false,
             clock: &clock,
         })
         .unwrap_err();
@@ -2121,6 +2389,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some("org_external_999"),
             store: Some(&full_store),
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2141,6 +2411,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some(&fx.org_id),
             store: Some(&full_store),
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2160,6 +2432,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some(&fx.org_id),
             store: Some(&outdated_store),
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: Some(&mnd_repo),
             clock: &v_clock,
         })
@@ -2180,6 +2454,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some(&fx.org_id),
             store: Some(&synced_empty_store),
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: Some(&mnd_repo),
             clock: &v_clock,
         })
@@ -2204,6 +2480,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some(&fx.org_id),
             store: Some(&full_store),
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2262,6 +2540,13 @@ mod tests {
             predecessor_manifest_hash: None,
             format_override: None,
             store: None,
+            store_backend: None,
+            trust_floor: None,
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: None,
+            detect_agt_qr: false,
             clock: &late_clock,
         })
         .unwrap_err();
@@ -2300,6 +2585,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some(&fx.org_id),
             store: Some(&store),
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2369,6 +2656,8 @@ mod tests {
             expected_context: BTreeMap::new(),
             local_org_id: Some(&fx.org_id),
             store: None,
+            store_backend: None,
+            trust_floor: None,
             mandate_repo: None,
             clock: &v_clock,
         })
@@ -2382,5 +2671,942 @@ mod tests {
             .any(|a| a.code == "PRINT_PROJECTION_MISMATCH"));
 
         let _ = fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn trust_floor_blocks_rolled_back_revocation_bypass_across_sign_and_verify() {
+        let fx = TestFixture::new();
+        let store_dir = temp_dir("rollback_store");
+        let explicit_floor_dir = temp_dir("rollback_explicit_floor");
+        let store = GenerationStore::open(&store_dir).unwrap();
+        let explicit_floor = TrustFloorStore::open(&explicit_floor_dir).unwrap();
+
+        // 1. Sign a document at day 1 with bundle v1 (sequence=1) -> persists floor v1 in store
+        let sign_out = fx.sign_default(fx.t0 + Duration::days(1), Some(&store));
+        let qr_art = export_print_code(&sign_out.signed_document, PrintChannel::Qr).unwrap();
+        assert_eq!(sign_out.trust_data.sequence, 1);
+        assert_eq!(
+            store.trust_floor_store().read_floor().unwrap().unwrap().max_sequence,
+            1
+        );
+
+        // 2. Hangalo issues bundle v2 (sequence=2, issued_at=t0+3d) revoking mnd_7f2a19 effective t0+3d
+        let mut tb_v2 = fx.trust_bundle_payload.clone();
+        tb_v2.version = "2026-10-17".into();
+        tb_v2.sequence = 2;
+        tb_v2.issued_at = fx.t0 + Duration::days(3);
+        tb_v2
+            .revoked_mandate_ids
+            .insert("mnd_7f2a19".into(), fx.t0 + Duration::days(3));
+        let tb_v2_cose =
+            sign_trust_bundle(&tb_v2, fx.dist_kp.secret_bytes(), "hangalo-root").unwrap();
+
+        // 3. Verifying day-1 document against bundle v2 advances both store floor and explicit floor to v2
+        let v_clock = FixedClock::new(fx.t0 + Duration::days(4));
+        let v_res = verify(&VerifyRequest {
+            input_bytes: &sign_out.signed_document,
+            trust_bundle_cose: &tb_v2_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: Some(&store),
+            store_backend: None,
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &v_clock,
+        })
+        .unwrap();
+        assert!(v_res.is_valid);
+        assert_eq!(v_res.trust_data.sequence, 2);
+        assert_eq!(
+            store.trust_floor_store().read_floor().unwrap().unwrap().max_sequence,
+            2
+        );
+
+        let v_qr_v2 = verify_printed_image(&VerifyRequest {
+            input_bytes: &qr_art.png_bytes,
+            trust_bundle_cose: &tb_v2_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: None,
+            store_backend: None,
+            trust_floor: Some(&explicit_floor),
+            mandate_repo: None,
+            clock: &v_clock,
+        })
+        .unwrap();
+        assert!(v_qr_v2.is_valid);
+        assert_eq!(explicit_floor.read_floor().unwrap().unwrap().max_sequence, 2);
+
+        // 4. Subsequent sign() with rolled-back bundle v1 MUST fail with TrustBundleRollbackRejected
+        let sign_rollback_err = sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &fx.mandate_cose,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: Some(&store),
+            store_backend: None,
+            trust_floor: None,
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: None,
+            detect_agt_qr: false,
+            clock: &v_clock,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            sign_rollback_err,
+            AcapError::TrustBundleRollbackRejected {
+                bundle_seq: 1,
+                floor_seq: 2,
+                ..
+            }
+        ));
+
+        // 5. Subsequent verify() (both digital PDF and printed QR) with rolled-back bundle v1 MUST fail
+        let verify_dig_err = verify_digital(&VerifyRequest {
+            input_bytes: &sign_out.signed_document,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: Some(&store),
+            store_backend: None,
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &v_clock,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            verify_dig_err,
+            AcapError::TrustBundleRollbackRejected {
+                bundle_seq: 1,
+                floor_seq: 2,
+                ..
+            }
+        ));
+
+        let verify_qr_err = verify_printed_image(&VerifyRequest {
+            input_bytes: &qr_art.png_bytes,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: None,
+            store_backend: None,
+            trust_floor: Some(&explicit_floor),
+            mandate_repo: None,
+            clock: &v_clock,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            verify_qr_err,
+            AcapError::TrustBundleRollbackRejected {
+                bundle_seq: 1,
+                floor_seq: 2,
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = fs::remove_dir_all(&explicit_floor_dir);
+    }
+
+    #[test]
+    fn unverified_sign_never_poisons_trust_floor_but_still_enforces_existing_floor() {
+        let fx = TestFixture::new();
+        let floor_dir = temp_dir("anti_poison_floor");
+        let floor_store = TrustFloorStore::open(&floor_dir).unwrap();
+
+        // Attacker crafts a fake unverified bundle signed by a rogue key with huge sequence/future date
+        let rogue_dist = Keypair::generate();
+        let mut poisoned_tb = fx.trust_bundle_payload.clone();
+        poisoned_tb.version = "2099-01-01-dos".into();
+        poisoned_tb.sequence = 999_999;
+        poisoned_tb.issued_at = fx.t0 + Duration::days(30);
+        let poisoned_cose =
+            sign_trust_bundle(&poisoned_tb, rogue_dist.secret_bytes(), "rogue").unwrap();
+
+        let future_mnd = MandatePayload {
+            issued_at: fx.t0,
+            expires_at: fx.t0 + Duration::days(60),
+            ..fx.mandate_payload.clone()
+        };
+        let future_mnd_cose = sign_mandate(&future_mnd, fx.org_kp.secret_bytes()).unwrap();
+
+        // 1. Unverified sign (distributor_pubkey: None) succeeds locally WITHOUT writing trust_floor.json
+        let poison_clock = FixedClock::new(fx.t0 + Duration::days(31));
+        sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &future_mnd_cose,
+            trust_bundle_cose: &poisoned_cose,
+            distributor_pubkey: None,
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: None,
+            store_backend: None,
+            trust_floor: Some(&floor_store),
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: None,
+            detect_agt_qr: false,
+            clock: &poison_clock,
+        })
+        .unwrap();
+        assert_eq!(
+            floor_store.read_floor().unwrap(),
+            None,
+            "unverified bundle MUST NOT create or advance trust_floor.json"
+        );
+
+        // 2. Legitimate Hangalo-authenticated bundle v2 (seq=2) advances floor cleanly
+        let mut tb_v2 = fx.trust_bundle_payload.clone();
+        tb_v2.sequence = 2;
+        tb_v2.issued_at = fx.t0 + Duration::days(2);
+        let tb_v2_cose =
+            sign_trust_bundle(&tb_v2, fx.dist_kp.secret_bytes(), "hangalo-root").unwrap();
+        let day3_clock = FixedClock::new(fx.t0 + Duration::days(3));
+        sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &fx.mandate_cose,
+            trust_bundle_cose: &tb_v2_cose,
+            distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: None,
+            store_backend: None,
+            trust_floor: Some(&floor_store),
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: None,
+            detect_agt_qr: false,
+            clock: &day3_clock,
+        })
+        .unwrap();
+        assert_eq!(floor_store.read_floor().unwrap().unwrap().max_sequence, 2);
+
+        // 3. Another unverified sign with poisoned seq=999_999 still does NOT advance max_sequence beyond 2
+        sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &future_mnd_cose,
+            trust_bundle_cose: &poisoned_cose,
+            distributor_pubkey: None,
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: None,
+            store_backend: None,
+            trust_floor: Some(&floor_store),
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: None,
+            detect_agt_qr: false,
+            clock: &poison_clock,
+        })
+        .unwrap();
+        assert_eq!(floor_store.read_floor().unwrap().unwrap().max_sequence, 2);
+
+        // 4. Unverified sign with rolled-back bundle v1 (seq=1 < 2) IS blocked by check_against_floor!
+        let unverified_rollback_err = sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &fx.mandate_cose,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: None,
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: None,
+            store_backend: None,
+            trust_floor: Some(&floor_store),
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: None,
+            detect_agt_qr: false,
+            clock: &day3_clock,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            unverified_rollback_err,
+            AcapError::TrustBundleRollbackRejected {
+                bundle_seq: 1,
+                floor_seq: 2,
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&floor_dir);
+    }
+
+    #[test]
+    fn persisted_floor_at_400_days_allows_same_bundle_verify_while_blocking_sign() {
+        let fx = TestFixture::new();
+        let store_dir = temp_dir("floor_400d");
+        let store = GenerationStore::open(&store_dir).unwrap();
+
+        // Day 1: sign document and persist floor (seq=1, issued_at=t0)
+        let sign_out = fx.sign_default(fx.t0 + Duration::days(1), Some(&store));
+        let qr_art = export_print_code(&sign_out.signed_document, PrintChannel::Qr).unwrap();
+        assert_eq!(
+            store.trust_floor_store().read_floor().unwrap().unwrap().max_sequence,
+            1
+        );
+
+        // Day 400 with the SAME bundle (`bundle == floor`):
+        // sign() fails with TrustBundleExpiredForSigning (NOT TrustBundleRollbackRejected)
+        let clock_400 = FixedClock::new(fx.t0 + Duration::days(400));
+        let sign_err = sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &fx.mandate_cose,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: Some(&store),
+            store_backend: None,
+            trust_floor: None,
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: None,
+            detect_agt_qr: false,
+            clock: &clock_400,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            sign_err,
+            AcapError::TrustBundleExpiredForSigning { age_days: 400 }
+        ));
+
+        // verify() (both digital PDF and printed QR) with `store` enabled STILL SUCCEEDS with stale: true
+        let v_dig = verify(&VerifyRequest {
+            input_bytes: &sign_out.signed_document,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: Some(&store),
+            store_backend: None,
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &clock_400,
+        })
+        .unwrap();
+        assert!(v_dig.is_valid);
+        assert!(v_dig.trust_data.stale);
+        assert_eq!(v_dig.trust_data.age_days, 400);
+        assert_eq!(v_dig.trust_data.staleness_tier, StalenessTier::ExpiredForSign);
+
+        let v_qr = verify(&VerifyRequest {
+            input_bytes: &qr_art.png_bytes,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: Some(&store),
+            store_backend: None,
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &clock_400,
+        })
+        .unwrap();
+        assert!(v_qr.is_valid);
+        assert!(v_qr.trust_data.stale);
+        assert_eq!(v_qr.trust_data.age_days, 400);
+
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn v16_sdk_license_enforcement_enterprise_oem_expiry_org_feature_and_unlocked_verify_print() {
+        use crate::license::{sign_sdk_license, LicenseMode, SdkLicensePayload, SDK_LICENSE_VERSION};
+
+        let fx = TestFixture::new();
+        // Long-lived mandate so license expiry tests isolate license rules cleanly
+        let mut long_mnd = fx.mandate_payload.clone();
+        long_mnd.mandate_id = "mnd_long_sdk".into();
+        long_mnd.expires_at = fx.t0 + Duration::days(300);
+        let long_mnd_cose = sign_mandate(&long_mnd, fx.org_kp.secret_bytes()).unwrap();
+
+        let ent_lic = SdkLicensePayload {
+            version: SDK_LICENSE_VERSION.into(),
+            license_id: "lic_ent_001".into(),
+            licensee_name: "Empresa Emissora Lda".into(),
+            license_mode: LicenseMode::Enterprise,
+            allowed_org_ids: vec![fx.org_id.clone()],
+            issued_at: fx.t0,
+            expires_at: fx.t0 + Duration::days(60),
+            tier: "enterprise".into(),
+            features: vec!["pdf_sign".into(), "print_qr".into()],
+            max_monthly_signatures: Some(50_000),
+        };
+        let ent_cose =
+            sign_sdk_license(&ent_lic, fx.dist_kp.secret_bytes(), "hangalo-root").unwrap();
+
+        let oem_lic = SdkLicensePayload {
+            version: SDK_LICENSE_VERSION.into(),
+            license_id: "lic_oem_001".into(),
+            licensee_name: "DS Angola Lda".into(),
+            license_mode: LicenseMode::OemPartner,
+            allowed_org_ids: vec!["*".into()],
+            issued_at: fx.t0,
+            expires_at: fx.t0 + Duration::days(60),
+            tier: "oem_isv".into(),
+            features: vec!["pdf_sign".into(), "service_mandates".into()],
+            max_monthly_signatures: None,
+        };
+        let oem_cose =
+            sign_sdk_license(&oem_lic, fx.dist_kp.secret_bytes(), "hangalo-root").unwrap();
+
+        let wrong_org_lic = SdkLicensePayload {
+            allowed_org_ids: vec!["org_other_only".into()],
+            ..ent_lic.clone()
+        };
+        let wrong_org_cose =
+            sign_sdk_license(&wrong_org_lic, fx.dist_kp.secret_bytes(), "hangalo-root").unwrap();
+
+        let day5 = FixedClock::new(fx.t0 + Duration::days(5));
+        let day45 = FixedClock::new(fx.t0 + Duration::days(45)); // 15 days left -> <= 30d warning
+        let day70 = FixedClock::new(fx.t0 + Duration::days(70)); // expired!
+
+        // 1. Missing license when required -> LicenseMissing
+        assert!(matches!(
+            sign(&SignRequest {
+                document_bytes: &fx.sample_pdf,
+                author_private_key: fx.author_kp.secret_bytes(),
+                mandate_cose: &long_mnd_cose,
+                trust_bundle_cose: &fx.trust_bundle_cose,
+                distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+                context_claims: BTreeMap::new(),
+                critical_fields: BTreeMap::new(),
+                predecessor_manifest_hash: None,
+                format_override: None,
+                store: None,
+                store_backend: None,
+                trust_floor: None,
+                sdk_license_cose: None,
+                require_sdk_license: true,
+                requested_features: &["pdf_sign"],
+                company_profile: None,
+                detect_agt_qr: false,
+                clock: &day5,
+            })
+            .unwrap_err(),
+            AcapError::LicenseMissing
+        ));
+
+        // 2. Valid enterprise license at day 5 -> succeeds with NO expiry warning
+        let ent_out = sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &long_mnd_cose,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: None,
+            store_backend: None,
+            trust_floor: None,
+            sdk_license_cose: Some(&ent_cose),
+            require_sdk_license: true,
+            requested_features: &["pdf_sign", "print_qr"],
+            company_profile: None,
+            detect_agt_qr: false,
+            clock: &day5,
+        })
+        .unwrap();
+        assert!(!ent_out
+            .advisories
+            .iter()
+            .any(|a| a.code == "SDK_LICENSE_EXPIRING_SOON"));
+
+        // 3. Valid OEM "*" license at day 45 (<= 30d left) -> succeeds WITH warning advisory
+        let oem_out = sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &long_mnd_cose,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: None,
+            store_backend: None,
+            trust_floor: None,
+            sdk_license_cose: Some(&oem_cose),
+            require_sdk_license: true,
+            requested_features: &["pdf_sign", "service_mandates"],
+            company_profile: None,
+            detect_agt_qr: false,
+            clock: &day45,
+        })
+        .unwrap();
+        assert!(oem_out
+            .advisories
+            .iter()
+            .any(|a| a.code == "SDK_LICENSE_EXPIRING_SOON"
+                && a.severity == AdvisorySeverity::Warning));
+
+        // 4. Unauthorized org_id -> LicenseOrgNotAuthorized
+        assert!(matches!(
+            sign(&SignRequest {
+                document_bytes: &fx.sample_pdf,
+                author_private_key: fx.author_kp.secret_bytes(),
+                mandate_cose: &long_mnd_cose,
+                trust_bundle_cose: &fx.trust_bundle_cose,
+                distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+                context_claims: BTreeMap::new(),
+                critical_fields: BTreeMap::new(),
+                predecessor_manifest_hash: None,
+                format_override: None,
+                store: None,
+                store_backend: None,
+                trust_floor: None,
+                sdk_license_cose: Some(&wrong_org_cose),
+                require_sdk_license: true,
+                requested_features: &["pdf_sign"],
+                company_profile: None,
+                detect_agt_qr: false,
+                clock: &day5,
+            })
+            .unwrap_err(),
+            AcapError::LicenseOrgNotAuthorized { .. }
+        ));
+
+        // 5. Missing required feature -> LicenseFeatureNotEnabled
+        assert!(matches!(
+            sign(&SignRequest {
+                document_bytes: &fx.sample_pdf,
+                author_private_key: fx.author_kp.secret_bytes(),
+                mandate_cose: &long_mnd_cose,
+                trust_bundle_cose: &fx.trust_bundle_cose,
+                distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+                context_claims: BTreeMap::new(),
+                critical_fields: BTreeMap::new(),
+                predecessor_manifest_hash: None,
+                format_override: None,
+                store: None,
+                store_backend: None,
+                trust_floor: None,
+                sdk_license_cose: Some(&ent_cose),
+                require_sdk_license: true,
+                requested_features: &["pdf_sign", "custom_qr_logo"],
+                company_profile: None,
+                detect_agt_qr: false,
+                clock: &day5,
+            })
+            .unwrap_err(),
+            AcapError::LicenseFeatureNotEnabled { .. }
+        ));
+
+        // 6. Expired license at day 70 -> blocks sign() with LicenseExpiredForSigning,
+        //    while verify(), inspect(), export_print_code_with_style(), and
+        //    stamp_pdf_for_print_with_options() remain 100% unlocked!
+        assert!(matches!(
+            sign(&SignRequest {
+                document_bytes: &fx.sample_pdf,
+                author_private_key: fx.author_kp.secret_bytes(),
+                mandate_cose: &long_mnd_cose,
+                trust_bundle_cose: &fx.trust_bundle_cose,
+                distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+                context_claims: BTreeMap::new(),
+                critical_fields: BTreeMap::new(),
+                predecessor_manifest_hash: None,
+                format_override: None,
+                store: None,
+                store_backend: None,
+                trust_floor: None,
+                sdk_license_cose: Some(&ent_cose),
+                require_sdk_license: true,
+                requested_features: &["pdf_sign"],
+                company_profile: None,
+                detect_agt_qr: false,
+                clock: &day70,
+            })
+            .unwrap_err(),
+            AcapError::LicenseExpiredForSigning { .. }
+        ));
+
+        let v_res = verify(&VerifyRequest {
+            input_bytes: &ent_out.signed_document,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: None,
+            store_backend: None,
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &day70,
+        })
+        .unwrap();
+        assert!(v_res.is_valid);
+        assert!(inspect(&ent_out.signed_document).unwrap().is_some());
+
+        let (styled_qr, report) = export_print_code_with_style(
+            &ent_out.signed_document,
+            &QrVisualStyle::default(),
+            30.0,
+            None,
+        )
+        .unwrap();
+        assert!(report.passed);
+        assert_eq!(styled_qr.short_code, ent_out.short_code);
+
+        let stamp_opts = StampPdfOptions {
+            placement: crate::pdf::QrPlacement {
+                size_mm: 30.0,
+                ..crate::pdf::QrPlacement::default()
+            },
+            ..StampPdfOptions::default()
+        };
+        let (stamped, _, stamp_report) =
+            stamp_pdf_for_print_with_options(&ent_out.signed_document, &stamp_opts, None).unwrap();
+        assert!(stamp_report.passed);
+        assert!(lopdf::Document::load_mem(&stamped).is_ok());
+    }
+
+    #[test]
+    fn v16_sign_injects_company_profile_and_agt_portal_url_and_stamps_with_logo_without_collision()
+    {
+        use crate::pdf::{PageSelection, QrAnchor, QrPlacement};
+        use crate::qr::QrCaptionMode;
+        use crate::template::{
+            CompanyContacts, CompanyLogo, CompanyProfile, DefaultQrStyle,
+            COMPANY_PROFILE_SCHEMA_VERSION,
+        };
+        use image::codecs::png::PngEncoder;
+        use image::{ExtendedColorType, ImageEncoder, Rgb, RgbImage};
+
+        let fx = TestFixture::new();
+        let agt_url = "https://portaldocontribuinte.minfin.gov.ao/validar-fatura?f=FT2026-00142";
+        let agt_invoice_pdf = pdf::create_sample_invoice_pdf_with_agt_qr(
+            "FATURA FT 2026/00142",
+            &["Cliente: Hangalo Tecnologias", "Total: 500000.00 AOA"],
+            agt_url,
+        )
+        .unwrap();
+
+        let mut logo_img = RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]));
+        for y in 10..54 {
+            for x in 10..54 {
+                logo_img.put_pixel(x, y, Rgb([10, 75, 130]));
+            }
+        }
+        let mut raw_logo_png = Vec::new();
+        PngEncoder::new(&mut raw_logo_png)
+            .write_image(logo_img.as_raw(), 64, 64, ExtendedColorType::Rgb8)
+            .unwrap();
+        let logo = CompanyLogo::from_raw_image(&raw_logo_png, 0.14).unwrap();
+        let logo_bytes = logo.decode_png_bytes().unwrap();
+
+        let profile = CompanyProfile {
+            schema_version: COMPANY_PROFILE_SCHEMA_VERSION.into(),
+            org_id: fx.org_id.clone(),
+            updated_at: fx.t0,
+            trade_name: Some("Hangalo Cloud Empresarial".into()),
+            branch_name: Some("Agência Talatona".into()),
+            contacts: CompanyContacts {
+                email: Some("faturacao@empresa.co.ao".into()),
+                phone: Some("+244 923 000 000".into()),
+                website: None,
+                address: None,
+            },
+            center_logo: Some(logo.clone()),
+            default_qr_style: DefaultQrStyle {
+                caption_mode: QrCaptionMode::CompactCode,
+                use_company_logo: true,
+                logo_area_ratio: 0.14,
+                default_size_mm: 25.0,
+            },
+        };
+
+        let sign_clock = FixedClock::new(fx.t0 + Duration::days(1));
+
+        // Foreign company_profile org_id must be rejected
+        let mut wrong_profile = profile.clone();
+        wrong_profile.org_id = "org_other_999".into();
+        assert!(matches!(
+            sign(&SignRequest {
+                document_bytes: &agt_invoice_pdf,
+                author_private_key: fx.author_kp.secret_bytes(),
+                mandate_cose: &fx.mandate_cose,
+                trust_bundle_cose: &fx.trust_bundle_cose,
+                distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+                context_claims: BTreeMap::new(),
+                critical_fields: BTreeMap::new(),
+                predecessor_manifest_hash: None,
+                format_override: None,
+                store: None,
+                store_backend: None,
+                trust_floor: None,
+                sdk_license_cose: None,
+                require_sdk_license: false,
+                requested_features: &[],
+                company_profile: Some(&wrong_profile),
+                detect_agt_qr: true,
+                clock: &sign_clock,
+            })
+            .unwrap_err(),
+            AcapError::TemplateValidation(_)
+        ));
+
+        // Valid sign with company_profile + detect_agt_qr
+        let out = sign(&SignRequest {
+            document_bytes: &agt_invoice_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &fx.mandate_cose,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: None,
+            store_backend: None,
+            trust_floor: None,
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: Some(&profile),
+            detect_agt_qr: true,
+            clock: &sign_clock,
+        })
+        .unwrap();
+
+        let v_res = verify(&VerifyRequest {
+            input_bytes: &out.signed_document,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: None,
+            store_backend: None,
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &sign_clock,
+        })
+        .unwrap();
+        assert!(v_res.is_valid);
+
+        let att = v_res.envelope.unwrap().attestation.unwrap();
+        let cp_claims = att.context_claims.get("company_profile").unwrap();
+        assert_eq!(cp_claims["trade_name"], serde_json::json!("Hangalo Cloud Empresarial"));
+        assert_eq!(cp_claims["center_logo_sha256"], serde_json::json!(logo.sha256_hex));
+        let cp_str = serde_json::to_string(cp_claims).unwrap();
+        assert!(!cp_str.contains("png_base64"));
+        assert_eq!(
+            att.context_claims["fiscal_links"]["agt_portal_url"],
+            serde_json::json!(agt_url)
+        );
+
+        // Stamping over TopRight AGT QR collides -> QrCollisionWithExistingCode
+        let colliding_opts = StampPdfOptions {
+            placement: QrPlacement {
+                page_selection: PageSelection::First,
+                anchor: QrAnchor::TopRight,
+                x_mm: None,
+                y_mm: None,
+                size_mm: 30.0,
+            },
+            style: QrVisualStyle {
+                caption_mode: QrCaptionMode::CompactCode,
+                use_company_logo: true,
+                logo_area_ratio: 0.14,
+                border: false,
+            },
+            prevent_qr_collision: true,
+        };
+        assert!(matches!(
+            stamp_pdf_for_print_with_options(
+                &out.signed_document,
+                &colliding_opts,
+                Some(&logo_bytes),
+            )
+            .unwrap_err(),
+            AcapError::QrCollisionWithExistingCode { page: 1, .. }
+        ));
+
+        // Stamping at TopCenter with center company logo coexists cleanly with AGT QR!
+        let safe_opts = StampPdfOptions {
+            placement: QrPlacement {
+                page_selection: PageSelection::First,
+                anchor: QrAnchor::TopCenter,
+                x_mm: None,
+                y_mm: None,
+                size_mm: 30.0,
+            },
+            style: QrVisualStyle {
+                caption_mode: QrCaptionMode::CompactCode,
+                use_company_logo: true,
+                logo_area_ratio: 0.14,
+                border: false,
+            },
+            prevent_qr_collision: true,
+        };
+        let (stamped_pdf, qr_art, report) =
+            stamp_pdf_for_print_with_options(&out.signed_document, &safe_opts, Some(&logo_bytes))
+                .unwrap();
+        assert!(report.passed);
+        assert!(report.decoded_roundtrip_ok);
+        assert!(lopdf::Document::load_mem(&stamped_pdf).is_ok());
+
+        // Decoded logo-branded QR image verifies cleanly
+        let qr_verify = verify_printed_image(&VerifyRequest {
+            input_bytes: &qr_art.png_bytes,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: None,
+            store_backend: None,
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &sign_clock,
+        })
+        .unwrap();
+        assert!(qr_verify.is_valid);
+    }
+
+    #[test]
+    fn v16_sign_output_generation_record_cbor_bstr_and_pluggable_store_backend_verify() {
+        use std::sync::RwLock;
+        use ciborium::value::Value as CborValue;
+        use crate::crypto::decode_cbor_value;
+
+        struct CustomSqlLikeBackend {
+            rows: RwLock<BTreeMap<[u8; 32], Vec<u8>>>,
+            synced_at: Option<DateTime<Utc>>,
+        }
+
+        impl GenerationStoreBackend for CustomSqlLikeBackend {
+            fn put_record(&self, envelope_sha256: &[u8; 32], record_cbor: &[u8]) -> Result<()> {
+                self.rows
+                    .write()
+                    .unwrap()
+                    .insert(*envelope_sha256, record_cbor.to_vec());
+                Ok(())
+            }
+            fn get_record(&self, envelope_sha256: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+                Ok(self.rows.read().unwrap().get(envelope_sha256).cloned())
+            }
+            fn last_sync_at(&self) -> Result<Option<DateTime<Utc>>> {
+                Ok(self.synced_at)
+            }
+        }
+
+        let fx = TestFixture::new();
+        let sign_ts = fx.t0 + Duration::days(1);
+        let clock = FixedClock::new(sign_ts);
+
+        let backend = CustomSqlLikeBackend {
+            rows: RwLock::new(BTreeMap::new()),
+            synced_at: Some(sign_ts + Duration::minutes(10)),
+        };
+
+        let out = sign(&SignRequest {
+            document_bytes: &fx.sample_pdf,
+            author_private_key: fx.author_kp.secret_bytes(),
+            mandate_cose: &fx.mandate_cose,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: Some(&fx.dist_kp.public_bytes()),
+            context_claims: BTreeMap::new(),
+            critical_fields: BTreeMap::new(),
+            predecessor_manifest_hash: None,
+            format_override: None,
+            store: None,
+            store_backend: Some(&backend),
+            trust_floor: None,
+            sdk_license_cose: None,
+            require_sdk_license: false,
+            requested_features: &[],
+            company_profile: None,
+            detect_agt_qr: false,
+            clock: &clock,
+        })
+        .unwrap();
+
+        // Confirm SignOutput.generation_record_cbor uses canonical CBOR bstr for all COSE blobs
+        let decoded = decode_cbor_value(&out.generation_record_cbor).unwrap();
+        if let CborValue::Map(entries) = decoded {
+            for field in ["envelope_sha256", "mandate_cose", "attestation_cose", "print_cose"] {
+                let val = entries
+                    .iter()
+                    .find_map(|(k, v)| matches!(k, CborValue::Text(s) if s == field).then_some(v))
+                    .unwrap();
+                assert!(matches!(val, CborValue::Bytes(_)), "expected bstr for {field}");
+            }
+        } else {
+            panic!("expected CBOR map");
+        }
+
+        // Printed QR resolves cleanly against the pluggable backend
+        let qr = export_print_code(&out.signed_document, PrintChannel::Qr).unwrap();
+        let v_res = verify_printed_image(&VerifyRequest {
+            input_bytes: &qr.png_bytes,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: None,
+            store_backend: Some(&backend),
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &clock,
+        })
+        .unwrap();
+        assert!(v_res.is_valid);
+        assert!(v_res.source.index_resolved);
+
+        // Tampering the custom SQL backend row triggers STORE_RECORD_TAMPERED
+        let mut tampered_rec: GenerationRecord = from_cbor(&out.generation_record_cbor).unwrap();
+        tampered_rec.attestation_cose[0] ^= 0xff;
+        let bad_cbor = to_deterministic_cbor(&tampered_rec).unwrap();
+        backend.put_record(&out.envelope_sha256, &bad_cbor).unwrap();
+
+        let v_tampered = verify_printed_image(&VerifyRequest {
+            input_bytes: &qr.png_bytes,
+            trust_bundle_cose: &fx.trust_bundle_cose,
+            distributor_pubkey: &fx.dist_kp.public_bytes(),
+            expected_context: BTreeMap::new(),
+            local_org_id: Some(&fx.org_id),
+            store: None,
+            store_backend: Some(&backend),
+            trust_floor: None,
+            mandate_repo: None,
+            clock: &clock,
+        })
+        .unwrap();
+        assert!(!v_tampered.is_valid);
+        assert!(v_tampered
+            .advisories
+            .iter()
+            .any(|a| a.code == "STORE_RECORD_TAMPERED"));
     }
 }

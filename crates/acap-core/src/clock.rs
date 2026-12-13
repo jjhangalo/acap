@@ -120,6 +120,7 @@ pub fn evaluate_trust_bundle_freshness(
 
     TrustDataReport {
         version: bundle.version.clone(),
+        sequence: bundle.sequence,
         issued_at: bundle.issued_at,
         age_days,
         stale,
@@ -184,6 +185,7 @@ mod tests {
     fn sample_bundle(issued_at: DateTime<Utc>) -> TrustBundlePayload {
         TrustBundlePayload {
             version: "2026-10-14".into(),
+            sequence: 1,
             issued_at,
             organizations: Vec::new(),
             revoked_kids: BTreeMap::new(),

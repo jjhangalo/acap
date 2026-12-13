@@ -1046,6 +1046,7 @@ mod tests {
         // Conflicting tax_id with different root key rejected (v1.0 §4.1)
         let bad_bundle = TrustBundlePayload {
             version: "2026-10-14".into(),
+            sequence: 1,
             issued_at: now,
             organizations: vec![
                 OrganizationRecord {
@@ -1071,13 +1072,14 @@ mod tests {
         // Valid trust bundle + mandate round-trip
         let good_bundle = TrustBundlePayload {
             version: "2026-10-14".into(),
+            sequence: 1,
             issued_at: now,
             organizations: vec![OrganizationRecord {
                 org_id: "org_1".into(),
                 org_name: "Empresa A".into(),
                 tax_id: "5412093".into(),
                 org_root_pubkey: org_kp1.public_hex(),
-                pre_registered_author_keys: author_keys,
+                pre_registered_author_keys: author_keys.clone(),
             }],
             revoked_kids: BTreeMap::new(),
             revoked_mandate_ids: BTreeMap::new(),
@@ -1086,6 +1088,26 @@ mod tests {
         let (verified_tb, kid) = verify_trust_bundle(&tb_cose, &dist.public_bytes()).unwrap();
         assert_eq!(kid.as_deref(), Some("hangalo-root"));
         assert_eq!(verified_tb, good_bundle);
+
+        // Legacy .acap-tb without `sequence` field verifies over raw bytes and defaults sequence to 0
+        let legacy_tb_map = CborValue::Map(vec![
+            (
+                CborValue::Text("version".into()),
+                CborValue::Text("2026-10-01-legacy".into()),
+            ),
+            (
+                CborValue::Text("issued_at".into()),
+                CborValue::Text(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            ),
+            (CborValue::Text("organizations".into()), CborValue::Array(vec![])),
+        ]);
+        let legacy_tb_cbor = encode_deterministic_cbor_value(&legacy_tb_map).unwrap();
+        let legacy_tb_cose =
+            sign_cose_sign1(&legacy_tb_cbor, dist.secret_bytes(), "hangalo-root").unwrap();
+        let (verified_legacy, _) =
+            verify_trust_bundle(&legacy_tb_cose, &dist.public_bytes()).unwrap();
+        assert_eq!(verified_legacy.sequence, 0);
+        assert_eq!(verified_legacy.version, "2026-10-01-legacy");
 
         let mnd = MandatePayload {
             mandate_id: "mnd_01".into(),
