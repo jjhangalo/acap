@@ -242,7 +242,7 @@ export const ProfileVaultView: React.FC<ProfileVaultViewProps> = ({
       setTrustFeedback({
         tone: 'valid',
         title: `Mandato ${mnd.mandate_id} importado`,
-        detail: `Autor: ${mnd.author_id} (${mnd.role}) · Escopo: ${mnd.scope} · Válido até ${formatUtcDateTime(
+        detail: `Signatário: ${mnd.author_id} (${mnd.role}) · Escopo: ${mnd.scope} · Válido até ${formatUtcDateTime(
           mnd.expires_at,
         )}.`,
       });
@@ -404,14 +404,22 @@ export const ProfileVaultView: React.FC<ProfileVaultViewProps> = ({
               </div>
             ) : (
               <div className="banner banner-warn">
-                <span>Nenhuma identidade legal ativa. Carregue um ficheiro .acap-tb abaixo.</span>
+                <span>Nenhuma identidade legal ativa.</span>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => bundleInputRef.current?.click()}
+                >
+                  <Upload size={13} />
+                  Importar .acap-tb
+                </button>
               </div>
             )}
 
             {Object.keys(workspace.pre_registered_author_keys).length > 0 && (
               <div>
                 <div className="field-label" style={{ marginBottom: 6 }}>
-                  Chaves de Autor Pré-Registadas no .acap-tb
+                  Chaves de Signatário Pré-Registadas no .acap-tb
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                   {Object.entries(workspace.pre_registered_author_keys).map(([kid, pub]) => (
@@ -728,244 +736,415 @@ export const ProfileVaultView: React.FC<ProfileVaultViewProps> = ({
         </div>
       </div>
 
-      {/* BOTTOM ROW: TrustBundle + Mandates + LAN Sync | Encrypted Local Key Vault + Admin */}
+      {/* BOTTOM ROW: Chaves do Cofre | Mandatos, TrustBundle/TrustFloor & LAN Sync + Sessão Admin */}
       <div className="grid-2">
-        {/* TrustBundle, TrustFloor, Mandates & LAN Sync */}
+        {/* Local Encrypted Vault */}
         <div className="card">
           <div className="card-header">
             <div>
               <h2 className="card-header-title">
-                <Shield size={16} />
-                Base de Confiança (.acap-tb), Mandatos &amp; Sincronização LAN
+                <KeyRound size={16} />
+                Chaves do Cofre (Argon2id + ChaCha20-Poly1305)
               </h2>
               <div className="card-header-sub">
-                Piso monotónico anti-rollback persistente (<code>trust_floor.json</code>) e
-                repositório de mandatos <code>.acap-mnd</code>.
+                Chaves privadas Ed25519 seladas em disco (0600) com zeroização automática após
+                assinatura.
               </div>
             </div>
+            <span className="badge badge-neutral mono">{workspace.vault_keys.length} chaves</span>
           </div>
           <div className="card-body">
-            {trustFeedback && (
-              <div className={`banner banner-${trustFeedback.tone}`}>
-                <div className="banner-content">
-                  {trustFeedback.tone === 'valid' ? (
-                    <CheckCircle2 size={17} style={{ flexShrink: 0, marginTop: 1 }} />
-                  ) : (
-                    <ShieldAlert size={17} style={{ flexShrink: 0, marginTop: 1 }} />
-                  )}
-                  <div style={{ fontSize: 12.5 }}>
-                    <div style={{ fontWeight: 700 }}>{trustFeedback.title}</div>
-                    <div>{trustFeedback.detail}</div>
+            {/* Existing Sealed Keys */}
+            {workspace.vault_keys.length > 0 ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {workspace.vault_keys.map((k) => (
+                  <div
+                    key={k.kid}
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      border: '1px solid var(--border-default)',
+                      background: 'var(--bg-subtle)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div className="mono" style={{ fontWeight: 700, fontSize: 12.5 }}>
+                        {k.kid}
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{k.label}</div>
+                      <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        Pub: {formatShortHex(k.public_key_hex, 12, 8)} · {k.kdf} · {k.cipher}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => handleDeleteVaultKey(k.kid)}
+                      title="Eliminar chave selada do cofre"
+                    >
+                      <Trash2 size={13} />
+                    </button>
                   </div>
+                ))}
+              </div>
+            ) : (
+              <div className="banner banner-warn" style={{ fontSize: 12.5 }}>
+                <div className="banner-content">
+                  <AlertTriangle size={16} />
+                  <span>
+                    Nenhuma chave de signatário selada no cofre local. Gere um novo par
+                    Ed25519 no formulário abaixo.
+                  </span>
                 </div>
               </div>
             )}
 
-            {/* Active TrustBundle & TrustFloor */}
-            <div
-              style={{
-                padding: 13,
-                borderRadius: 8,
-                background: 'var(--bg-subtle)',
-                border: '1px solid var(--border-default)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <strong style={{ fontSize: 13 }}>TrustBundle Ativo &amp; TrustFloor</strong>
-                {bundleStale && (
-                  <span
-                    className={`badge ${
-                      bundleStale.tone === 'valid'
-                        ? 'badge-valid'
-                        : bundleStale.tone === 'warn'
-                          ? 'badge-warn'
-                          : 'badge-invalid'
-                    }`}
-                  >
-                    {bundleStale.label}
-                  </span>
-                )}
-              </div>
-
-              <div className="kv-list" style={{ fontSize: 12.5 }}>
-                <span className="kv-key">Versão / Sequence</span>
-                <span className="kv-val mono">
-                  {workspace.trust_data
-                    ? `v${workspace.trust_data.version} · seq #${workspace.trust_data.sequence} (${workspace.trust_data.age_days}d)`
-                    : 'Não carregado'}
-                </span>
-                <span className="kv-key">Emitido Em</span>
-                <span className="kv-val mono">
-                  {formatUtcDateTime(workspace.trust_data?.issued_at)}
-                </span>
-                <span className="kv-key">TrustFloor (High-Water)</span>
-                <span className="kv-val mono">
-                  {workspace.trust_floor
-                    ? `max_seq #${workspace.trust_floor.max_sequence} · v${workspace.trust_floor.last_version}`
-                    : 'Ainda sem piso gravado'}
-                </span>
-              </div>
-
-              <div className="btn-group" style={{ marginTop: 4 }}>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={() => bundleInputRef.current?.click()}
-                >
-                  <Upload size={13} />
-                  Aplicar Novo .acap-tb
-                </button>
-                <input
-                  ref={bundleInputRef}
-                  type="file"
-                  accept=".acap-tb,.cbor,.json,application/octet-stream"
-                  style={{ display: 'none' }}
-                  onChange={async (e) => {
-                    const f = e.target.files?.[0];
-                    if (f) await handleApplyTrustBundle(f);
-                    e.target.value = '';
-                  }}
-                />
-
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => mandateInputRef.current?.click()}
-                >
-                  <Upload size={13} />
-                  Importar Mandato .acap-mnd
-                </button>
-                <input
-                  ref={mandateInputRef}
-                  type="file"
-                  accept=".acap-mnd,.cbor,application/octet-stream"
-                  style={{ display: 'none' }}
-                  onChange={async (e) => {
-                    const f = e.target.files?.[0];
-                    if (f) await handleImportMandate(f);
-                    e.target.value = '';
-                  }}
-                />
-              </div>
-            </div>
-
-            {/* Pinned Distributor Key (hangalo.pub) */}
-            <div className="field-group">
-              <label className="field-label">Chave Pública Raiz Hangalo (hangalo.pub · 64 hex)</label>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  className="input mono"
-                  value={distPubHex}
-                  onChange={(e) => setDistPubHex(e.target.value)}
-                  placeholder="64 caracteres hexadecimais Ed25519"
-                />
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={handleSaveDistributorPubkey}
-                >
-                  Guardar
-                </button>
-              </div>
-            </div>
-
-            {/* Imported Mandates Table */}
-            <div>
-              <div className="field-label" style={{ marginBottom: 6 }}>
-                Mandatos Corporativos Importados ({workspace.mandates.length})
-              </div>
-              {workspace.mandates.length > 0 ? (
-                <table className="table">
-                  <thead>
-                    <tr>
-                      <th>Mandato</th>
-                      <th>Autor / Cargo</th>
-                      <th>Validade</th>
-                      <th>Estado</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {workspace.mandates.map((m) => (
-                      <tr key={m.mandate_id}>
-                        <td className="mono" style={{ fontSize: 12 }}>
-                          {m.mandate_id}
-                        </td>
-                        <td>
-                          <div style={{ fontWeight: 600 }}>{m.author_id}</div>
-                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{m.role}</div>
-                        </td>
-                        <td className="mono" style={{ fontSize: 11.5 }}>
-                          {m.expires_at.slice(0, 10)}
-                        </td>
-                        <td>
-                          {m.is_revoked ? (
-                            <span className="badge badge-invalid">Revogado</span>
-                          ) : m.is_expired ? (
-                            <span className="badge badge-warn">Expirado</span>
-                          ) : (
-                            <span className="badge badge-valid">
-                              Ativo{m.has_vault_key ? ' + Chave' : ''}
-                            </span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              ) : (
-                <div className="field-hint">Nenhum mandato .acap-mnd importado neste posto.</div>
-              )}
-            </div>
-
             <div className="divider" />
 
-            {/* LAN / USB Workspace Sync */}
-            <div className="field-group">
-              <label className="field-label">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <FolderSync size={14} />
-                  Diretório Partilhado LAN / Unidade USB (GenerationStore + Templates)
-                </span>
-                <span className="mono field-hint">{workspace.records_count} registos locais</span>
-              </label>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  className="input mono"
-                  value={lanDir}
-                  onChange={(e) => setLanDir(e.target.value)}
-                  placeholder="/mnt/lan-acap/sede ou \\servidor\acap-store"
-                />
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={syncing}
-                  onClick={() => handleSaveLanDirAndSync(false)}
-                >
-                  Definir
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={syncing || !lanDir.trim()}
-                  onClick={() => handleSaveLanDirAndSync(true)}
-                >
-                  <RefreshCw size={13} />
-                  {syncing ? 'A sincronizar…' : 'Sincronizar Agora'}
-                </button>
-              </div>
-              <div className="field-hint mono">
-                Última sincronização:{' '}
-                {formatUtcDateTime(syncReport?.synced_at ?? workspace.sync_state.last_sync_at)}
-              </div>
+            {/* Generate or Import Key Form */}
+            <div className="btn-group">
+              <button
+                type="button"
+                className={`btn btn-sm ${
+                  vaultMode === 'generate' ? 'btn-primary' : 'btn-secondary'
+                }`}
+                onClick={() => setVaultMode('generate')}
+              >
+                <Plus size={13} />
+                Gerar Novo Par Ed25519
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${
+                  vaultMode === 'import' ? 'btn-primary' : 'btn-secondary'
+                }`}
+                onClick={() => setVaultMode('import')}
+              >
+                <Upload size={13} />
+                Importar Chave Existente (Hex)
+              </button>
             </div>
+
+            <form onSubmit={handleVaultSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="field-row">
+                <div className="field-group">
+                  <label className="field-label">Identificador da Chave (KID)</label>
+                  <input
+                    className="input mono"
+                    required
+                    value={newKid}
+                    onChange={(e) => setNewKid(e.target.value)}
+                    placeholder="org_ao_5412093:usr_ana:2026-11"
+                  />
+                </div>
+                <div className="field-group">
+                  <label className="field-label">Etiqueta / Titular</label>
+                  <input
+                    className="input"
+                    value={newLabel}
+                    onChange={(e) => setNewLabel(e.target.value)}
+                    placeholder="Ana Silva — Contabilidade"
+                  />
+                </div>
+              </div>
+
+              {vaultMode === 'import' && (
+                <div className="field-group">
+                  <label className="field-label">Chave Privada Ed25519 (64 hex / 32 bytes)</label>
+                  <input
+                    className="input mono"
+                    type="password"
+                    required
+                    value={importSecretHex}
+                    onChange={(e) => setImportSecretHex(e.target.value)}
+                    placeholder="64 caracteres hexadecimais (zeroizados após selagem)"
+                  />
+                </div>
+              )}
+
+              <div className="field-group">
+                <label className="field-label">Frase-Passe de Selagem Argon2id</label>
+                <input
+                  className="input"
+                  type="password"
+                  required
+                  minLength={6}
+                  value={newPassphrase}
+                  onChange={(e) => setNewPassphrase(e.target.value)}
+                  placeholder="Mínimo 6 caracteres (protege o ficheiro .acap-vault)"
+                />
+              </div>
+
+              {vaultFeedback && (
+                <div className={`banner banner-${vaultFeedback.tone}`} style={{ fontSize: 12.5 }}>
+                  <span>{vaultFeedback.text}</span>
+                </div>
+              )}
+
+              <div className="btn-group" style={{ justifyContent: 'flex-end' }}>
+                <button type="submit" className="btn btn-emerald btn-sm" disabled={vaultBusy}>
+                  <KeyRound size={14} />
+                  {vaultBusy
+                    ? 'A selar com Argon2id…'
+                    : vaultMode === 'generate'
+                      ? 'Gerar e Selar Chave no Cofre'
+                      : 'Importar e Selar Chave no Cofre'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
 
-        {/* Encrypted Local Key Vault + Admin Role Lock */}
+        {/* Mandatos, TrustBundle/TrustFloor & LAN Sync + Sessão Admin */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          {/* TrustBundle, TrustFloor, Mandates & LAN Sync */}
+          <div className="card">
+            <div className="card-header">
+              <div>
+                <h2 className="card-header-title">
+                  <Shield size={16} />
+                  Mandatos, TrustBundle/TrustFloor (.acap-tb) &amp; Sincronização LAN
+                </h2>
+                <div className="card-header-sub">
+                  Piso monotónico anti-rollback persistente (<code>trust_floor.json</code>) e
+                  repositório de mandatos <code>.acap-mnd</code>.
+                </div>
+              </div>
+            </div>
+            <div className="card-body">
+              {trustFeedback && (
+                <div className={`banner banner-${trustFeedback.tone}`}>
+                  <div className="banner-content">
+                    {trustFeedback.tone === 'valid' ? (
+                      <CheckCircle2 size={17} style={{ flexShrink: 0, marginTop: 1 }} />
+                    ) : (
+                      <ShieldAlert size={17} style={{ flexShrink: 0, marginTop: 1 }} />
+                    )}
+                    <div style={{ fontSize: 12.5 }}>
+                      <div style={{ fontWeight: 700 }}>{trustFeedback.title}</div>
+                      <div>{trustFeedback.detail}</div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Active TrustBundle & TrustFloor */}
+              <div
+                style={{
+                  padding: 13,
+                  borderRadius: 8,
+                  background: 'var(--bg-subtle)',
+                  border: '1px solid var(--border-default)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong style={{ fontSize: 13 }}>TrustBundle Ativo &amp; TrustFloor</strong>
+                  {bundleStale && (
+                    <span
+                      className={`badge ${
+                        bundleStale.tone === 'valid'
+                          ? 'badge-valid'
+                          : bundleStale.tone === 'warn'
+                            ? 'badge-warn'
+                            : 'badge-invalid'
+                      }`}
+                    >
+                      {bundleStale.label}
+                    </span>
+                  )}
+                </div>
+
+                <div className="kv-list" style={{ fontSize: 12.5 }}>
+                  <span className="kv-key">Versão / Sequence</span>
+                  <span className="kv-val mono">
+                    {workspace.trust_data
+                      ? `v${workspace.trust_data.version} · seq #${workspace.trust_data.sequence} (${workspace.trust_data.age_days}d)`
+                      : 'Não carregado'}
+                  </span>
+                  <span className="kv-key">Emitido Em</span>
+                  <span className="kv-val mono">
+                    {formatUtcDateTime(workspace.trust_data?.issued_at)}
+                  </span>
+                  <span className="kv-key">TrustFloor (High-Water)</span>
+                  <span className="kv-val mono">
+                    {workspace.trust_floor
+                      ? `max_seq #${workspace.trust_floor.max_sequence} · v${workspace.trust_floor.last_version}`
+                      : 'Ainda sem piso gravado'}
+                  </span>
+                </div>
+
+                <div className="btn-group" style={{ marginTop: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => bundleInputRef.current?.click()}
+                  >
+                    <Upload size={13} />
+                    Aplicar Novo .acap-tb
+                  </button>
+                  <input
+                    ref={bundleInputRef}
+                    type="file"
+                    accept=".acap-tb,.cbor,.json,application/octet-stream"
+                    style={{ display: 'none' }}
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (f) await handleApplyTrustBundle(f);
+                      e.target.value = '';
+                    }}
+                  />
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => mandateInputRef.current?.click()}
+                  >
+                    <Upload size={13} />
+                    Importar Mandato .acap-mnd
+                  </button>
+                  <input
+                    ref={mandateInputRef}
+                    type="file"
+                    accept=".acap-mnd,.cbor,application/octet-stream"
+                    style={{ display: 'none' }}
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (f) await handleImportMandate(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Pinned Distributor Key (hangalo.pub) */}
+              <div className="field-group">
+                <label className="field-label">Chave Pública Raiz Hangalo (hangalo.pub · 64 hex)</label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    className="input mono"
+                    value={distPubHex}
+                    onChange={(e) => setDistPubHex(e.target.value)}
+                    placeholder="64 caracteres hexadecimais Ed25519"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleSaveDistributorPubkey}
+                  >
+                    Guardar
+                  </button>
+                </div>
+              </div>
+
+              {/* Imported Mandates Table */}
+              <div>
+                <div className="field-label" style={{ marginBottom: 6 }}>
+                  Mandatos Corporativos Importados ({workspace.mandates.length})
+                </div>
+                {workspace.mandates.length > 0 ? (
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>Mandato</th>
+                        <th>Signatário / Cargo</th>
+                        <th>Validade</th>
+                        <th>Estado</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {workspace.mandates.map((m) => (
+                        <tr key={m.mandate_id}>
+                          <td className="mono" style={{ fontSize: 12 }}>
+                            {m.mandate_id}
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: 600 }}>{m.author_id}</div>
+                            <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{m.role}</div>
+                          </td>
+                          <td className="mono" style={{ fontSize: 11.5 }}>
+                            {m.expires_at.slice(0, 10)}
+                          </td>
+                          <td>
+                            {m.is_revoked ? (
+                              <span className="badge badge-invalid">Revogado</span>
+                            ) : m.is_expired ? (
+                              <span className="badge badge-warn">Expirado</span>
+                            ) : (
+                              <span className="badge badge-valid">
+                                Ativo{m.has_vault_key ? ' + Chave' : ''}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : (
+                  <div className="field-hint">
+                    Nenhum mandato .acap-mnd importado neste posto.{' '}
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => mandateInputRef.current?.click()}
+                    >
+                      <Upload size={13} />
+                      Importar Mandato .acap-mnd
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="divider" />
+
+              {/* LAN / USB Workspace Sync */}
+              <div className="field-group">
+                <label className="field-label">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <FolderSync size={14} />
+                    Diretório Partilhado LAN / Unidade USB (GenerationStore + Templates)
+                  </span>
+                  <span className="mono field-hint">{workspace.records_count} registos locais</span>
+                </label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    className="input mono"
+                    value={lanDir}
+                    onChange={(e) => setLanDir(e.target.value)}
+                    placeholder="/mnt/lan-acap/sede ou \\servidor\acap-store"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={syncing}
+                    onClick={() => handleSaveLanDirAndSync(false)}
+                  >
+                    Definir
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={syncing || !lanDir.trim()}
+                    onClick={() => handleSaveLanDirAndSync(true)}
+                  >
+                    <RefreshCw size={13} />
+                    {syncing ? 'A sincronizar…' : 'Sincronizar Agora'}
+                  </button>
+                </div>
+                <div className="field-hint mono">
+                  Última sincronização:{' '}
+                  {formatUtcDateTime(syncReport?.synced_at ?? workspace.sync_state.last_sync_at)}
+                </div>
+              </div>
+            </div>
+          </div>
+
           {/* Admin Governance Card */}
           <div className="card">
             <div className="card-header">
@@ -1004,164 +1183,6 @@ export const ProfileVaultView: React.FC<ProfileVaultViewProps> = ({
                   </button>
                 )}
               </div>
-            </div>
-          </div>
-
-          {/* Local Encrypted Vault */}
-          <div className="card">
-            <div className="card-header">
-              <div>
-                <h2 className="card-header-title">
-                  <KeyRound size={16} />
-                  Cofre Local Cifrado (Argon2id + ChaCha20-Poly1305)
-                </h2>
-                <div className="card-header-sub">
-                  Chaves privadas Ed25519 seladas em disco (0600) com zeroização automática após
-                  assinatura.
-                </div>
-              </div>
-              <span className="badge badge-neutral mono">{workspace.vault_keys.length} chaves</span>
-            </div>
-            <div className="card-body">
-              {/* Existing Sealed Keys */}
-              {workspace.vault_keys.length > 0 ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  {workspace.vault_keys.map((k) => (
-                    <div
-                      key={k.kid}
-                      style={{
-                        padding: '10px 12px',
-                        borderRadius: 8,
-                        border: '1px solid var(--border-default)',
-                        background: 'var(--bg-subtle)',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: 10,
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div className="mono" style={{ fontWeight: 700, fontSize: 12.5 }}>
-                          {k.kid}
-                        </div>
-                        <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{k.label}</div>
-                        <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          Pub: {formatShortHex(k.public_key_hex, 12, 8)} · {k.kdf} · {k.cipher}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        onClick={() => handleDeleteVaultKey(k.kid)}
-                        title="Eliminar chave selada do cofre"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="banner banner-warn" style={{ fontSize: 12.5 }}>
-                  <div className="banner-content">
-                    <AlertTriangle size={16} />
-                    <span>Nenhuma chave de autor selada no cofre local.</span>
-                  </div>
-                </div>
-              )}
-
-              <div className="divider" />
-
-              {/* Generate or Import Key Form */}
-              <div className="btn-group">
-                <button
-                  type="button"
-                  className={`btn btn-sm ${
-                    vaultMode === 'generate' ? 'btn-primary' : 'btn-secondary'
-                  }`}
-                  onClick={() => setVaultMode('generate')}
-                >
-                  <Plus size={13} />
-                  Gerar Novo Par Ed25519
-                </button>
-                <button
-                  type="button"
-                  className={`btn btn-sm ${
-                    vaultMode === 'import' ? 'btn-primary' : 'btn-secondary'
-                  }`}
-                  onClick={() => setVaultMode('import')}
-                >
-                  <Upload size={13} />
-                  Importar Chave Existente (Hex)
-                </button>
-              </div>
-
-              <form onSubmit={handleVaultSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div className="field-row">
-                  <div className="field-group">
-                    <label className="field-label">Identificador da Chave (KID)</label>
-                    <input
-                      className="input mono"
-                      required
-                      value={newKid}
-                      onChange={(e) => setNewKid(e.target.value)}
-                      placeholder="org_ao_5412093:usr_ana:2026-11"
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label">Etiqueta / Titular</label>
-                    <input
-                      className="input"
-                      value={newLabel}
-                      onChange={(e) => setNewLabel(e.target.value)}
-                      placeholder="Ana Silva — Contabilidade"
-                    />
-                  </div>
-                </div>
-
-                {vaultMode === 'import' && (
-                  <div className="field-group">
-                    <label className="field-label">Chave Privada Ed25519 (64 hex / 32 bytes)</label>
-                    <input
-                      className="input mono"
-                      type="password"
-                      required
-                      value={importSecretHex}
-                      onChange={(e) => setImportSecretHex(e.target.value)}
-                      placeholder="64 caracteres hexadecimais (zeroizados após selagem)"
-                    />
-                  </div>
-                )}
-
-                <div className="field-group">
-                  <label className="field-label">Frase-Passe de Selagem Argon2id</label>
-                  <input
-                    className="input"
-                    type="password"
-                    required
-                    minLength={6}
-                    value={newPassphrase}
-                    onChange={(e) => setNewPassphrase(e.target.value)}
-                    placeholder="Mínimo 6 caracteres (protege o ficheiro .acap-vault)"
-                  />
-                </div>
-
-                {vaultFeedback && (
-                  <div className={`banner banner-${vaultFeedback.tone}`} style={{ fontSize: 12.5 }}>
-                    <span>{vaultFeedback.text}</span>
-                  </div>
-                )}
-
-                <div className="btn-group" style={{ justifyContent: 'flex-end' }}>
-                  <button type="submit" className="btn btn-emerald btn-sm" disabled={vaultBusy}>
-                    <KeyRound size={14} />
-                    {vaultBusy
-                      ? 'A selar com Argon2id…'
-                      : vaultMode === 'generate'
-                        ? 'Gerar e Selar Chave no Cofre'
-                        : 'Importar e Selar Chave no Cofre'}
-                  </button>
-                </div>
-              </form>
             </div>
           </div>
         </div>
