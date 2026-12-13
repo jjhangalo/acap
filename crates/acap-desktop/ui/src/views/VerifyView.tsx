@@ -1,15 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Building2,
   Camera,
   CameraOff,
   CheckCircle2,
-  Clock,
   ExternalLink,
   Eye,
   FileSearch,
-  Lock,
   ScanLine,
   ShieldAlert,
   ShieldCheck,
@@ -23,6 +20,12 @@ import {
   type WorkspaceStatusDto,
 } from '../api/types';
 import { bytesToBase64, fileToUint8Array } from '../utils/base64';
+import {
+  buildVerifyCheckRows,
+  selectCheckRow,
+  selectedRow,
+  type CheckRowSelectionState,
+} from '../utils/verifyChecks';
 import {
   formatShortHex,
   formatUtcDateTime,
@@ -44,6 +47,7 @@ export const VerifyView: React.FC<VerifyViewProps> = ({ workspace }) => {
   const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<DesktopVerifyResponse | null>(null);
+  const [sel, setSel] = useState<CheckRowSelectionState>({ selectedId: null });
 
   // Live Camera / Webcam Capture state
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -70,6 +74,7 @@ export const VerifyView: React.FC<VerifyViewProps> = ({ workspace }) => {
 
   const runVerification = useCallback(
     async (bytes: Uint8Array, label: string, imageDataUrl: string | null = null) => {
+      setSel({ selectedId: null });
       setVerifying(true);
       setError(null);
       setArtifactName(label);
@@ -162,6 +167,8 @@ export const VerifyView: React.FC<VerifyViewProps> = ({ workspace }) => {
   };
 
   const v = result?.verification ?? null;
+  const rows = result && v ? buildVerifyCheckRows(v, result) : [];
+  const current = selectedRow(rows, sel.selectedId);
   const criticalFields = v?.envelope?.print_projection?.critical_fields ?? null;
   const criticalEntries = criticalFields ? Object.entries(criticalFields) : [];
   const isPrintedScan = v?.source.origin === 'printed_scan';
@@ -386,212 +393,155 @@ export const VerifyView: React.FC<VerifyViewProps> = ({ workspace }) => {
             </div>
           )}
 
-          {/* 5 Independent Cryptographic Check Cards */}
-          <div className="grid-5">
-            <div className={`check-card ${v.checks.integrity.passed ? 'pass' : 'fail'}`}>
-              <div className="check-card-head">
-                <span className="check-card-title">1. Integridade</span>
-                <span
-                  className={`badge ${v.checks.integrity.passed ? 'badge-valid' : 'badge-invalid'}`}
-                >
-                  {v.checks.integrity.passed ? 'PASS' : 'FAIL'}
-                </span>
-              </div>
-              <div className="check-card-detail">
-                Cobertura exaustiva:{' '}
-                <strong>{v.checks.integrity.coverage_exhaustive ? 'Sim (2 regiões)' : 'Não'}</strong>
-              </div>
-              <div className="check-card-detail mono">
-                {formatShortHex(v.checks.integrity.envelope_hash, 10, 6)}
-              </div>
-            </div>
 
-            <div className={`check-card ${v.checks.author_signature.passed ? 'pass' : 'fail'}`}>
-              <div className="check-card-head">
-                <span className="check-card-title">2. Assinatura do Autor</span>
-                <span
-                  className={`badge ${
-                    v.checks.author_signature.passed ? 'badge-valid' : 'badge-invalid'
-                  }`}
+          <div className="verify-layout">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }} role="list" aria-label="Controlos de verificação">
+              {rows.map((row) => (
+                <button
+                  key={row.id}
+                  type="button"
+                  className={`check-row ${current?.id === row.id ? 'selected' : ''}`}
+                  onClick={() => setSel(selectCheckRow(sel, row.id))}
+                  aria-pressed={current?.id === row.id}
                 >
-                  {v.checks.author_signature.passed ? 'PASS' : 'FAIL'}
-                </span>
-              </div>
-              <div className="check-card-detail">
-                Autor: <strong>{v.checks.author_signature.signer_id ?? '—'}</strong>
-              </div>
-              <div className="check-card-detail mono">
-                {v.checks.author_signature.signer_kid ?? '—'}
-              </div>
+                  <span>{row.title}</span>
+                  <span className={`check-row-state-${row.state}`}>
+                    {row.state === 'pass' ? 'PASS' : row.state === 'fail' ? 'FAIL' : 'INDETERMINADO'}
+                  </span>
+                </button>
+              ))}
             </div>
-
-            <div className={`check-card ${v.checks.corporate_authority.passed ? 'pass' : 'fail'}`}>
-              <div className="check-card-head">
-                <span className="check-card-title">3. Autoridade Corporativa</span>
-                <span
-                  className={`badge ${
-                    v.checks.corporate_authority.passed ? 'badge-valid' : 'badge-invalid'
-                  }`}
-                >
-                  {v.checks.corporate_authority.passed ? 'PASS' : 'FAIL'}
-                </span>
+            <div className="card">
+              <div className="card-header">
+                <h3 className="card-header-title">{current?.title ?? 'Detalhe'}</h3>
               </div>
-              <div className="check-card-detail">
-                Org: <strong>{v.checks.corporate_authority.organization_name ?? '—'}</strong>
-              </div>
-              <div className="check-card-detail mono">
-                {v.checks.corporate_authority.mandate_id ?? '—'}
-              </div>
-            </div>
-
-            <div className={`check-card ${v.checks.mandate_compliance.passed ? 'pass' : 'fail'}`}>
-              <div className="check-card-head">
-                <span className="check-card-title">4. Conformidade do Mandato</span>
-                <span
-                  className={`badge ${
-                    v.checks.mandate_compliance.passed ? 'badge-valid' : 'badge-invalid'
-                  }`}
-                >
-                  {v.checks.mandate_compliance.passed ? 'PASS' : 'FAIL'}
-                </span>
-              </div>
-              <div className="check-card-detail">
-                Expirado: <strong>{v.checks.mandate_compliance.expired ? 'Sim' : 'Não'}</strong> ·
-                Revogado: <strong>{v.checks.mandate_compliance.revoked ? 'Sim' : 'Não'}</strong>
-              </div>
-              {v.checks.mandate_compliance.context_divergences.length > 0 && (
-                <div className="check-card-detail" style={{ color: '#991b1b' }}>
-                  {v.checks.mandate_compliance.context_divergences.join('; ')}
-                </div>
-              )}
-            </div>
-
-            <div className={`check-card ${v.checks.format_consistency.passed ? 'pass' : 'fail'}`}>
-              <div className="check-card-head">
-                <span className="check-card-title">5. Consistência de Formato</span>
-                <span
-                  className={`badge ${
-                    v.checks.format_consistency.passed ? 'badge-valid' : 'badge-invalid'
-                  }`}
-                >
-                  {v.checks.format_consistency.passed ? 'PASS' : 'FAIL'}
-                </span>
-              </div>
-              <div className="check-card-detail mono">
-                Declarado: {v.checks.format_consistency.declared}
-              </div>
-              <div className="check-card-detail mono">
-                Detetado: {v.checks.format_consistency.detected}
-              </div>
-            </div>
-          </div>
-
-          {/* Visual Hierarchy: Legal Identity (.acap-tb) vs Operational Profile + Anti-Transplant Card */}
-          <div className="grid-2">
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-              {/* Verified Legal Identity (Primary Authority) */}
-              <div className="card card-verified">
-                <div className="card-header">
-                  <div>
-                    <h3 className="card-header-title" style={{ color: '#065f46' }}>
-                      <Lock size={15} color="#059669" />
-                      Identidade Legal Verificada (.acap-tb — Hangalo)
-                    </h3>
-                    <div className="card-header-sub">
-                      Atributos blindados assinados pela chave raiz da Hangalo Tecnologias.
-                    </div>
+              <div className="card-body">
+                {current?.id === 'integrity' && (
+                  <div className="kv-list">
+                    <span className="kv-key">Cobertura exaustiva</span>
+                    <span className="kv-val">{v.checks.integrity.coverage_exhaustive ? 'Sim (2 regiões)' : 'Não'}</span>
+                    <span className="kv-key">Envelope SHA-256</span>
+                    <span className="kv-val mono">{formatShortHex(v.checks.integrity.envelope_hash, 10, 6)}</span>
                   </div>
-                  <span className="badge badge-valid">Autoridade Verificada</span>
-                </div>
-                <div className="card-body">
-                  {result.legal_identity ? (
+                )}
+                {current?.id === 'author_signature' && (
+                  <div className="kv-list">
+                    <span className="kv-key">Signatário</span>
+                    <span className="kv-val">{v.checks.author_signature.signer_id ?? '—'}</span>
+                    <span className="kv-key">KID</span>
+                    <span className="kv-val mono">{v.checks.author_signature.signer_kid ?? '—'}</span>
+                  </div>
+                )}
+                {current?.id === 'corporate_authority' && (
+                  <div className="kv-list">
+                    <span className="kv-key">Organização</span>
+                    <span className="kv-val">{v.checks.corporate_authority.organization_name ?? '—'}</span>
+                    <span className="kv-key">Mandato</span>
+                    <span className="kv-val mono">{v.checks.corporate_authority.mandate_id ?? '—'}</span>
+                  </div>
+                )}
+                {current?.id === 'mandate_compliance' && (
+                  <div className="kv-list">
+                    <span className="kv-key">Expirado</span>
+                    <span className="kv-val">{v.checks.mandate_compliance.expired ? 'Sim' : 'Não'}</span>
+                    <span className="kv-key">Revogado</span>
+                    <span className="kv-val">{v.checks.mandate_compliance.revoked ? 'Sim' : 'Não'}</span>
+                    {v.checks.mandate_compliance.context_divergences.length > 0 && (
+                      <>
+                        <span className="kv-key">Divergências</span>
+                        <span className="kv-val" style={{ color: '#991b1b' }}>{v.checks.mandate_compliance.context_divergences.join('; ')}</span>
+                      </>
+                    )}
+                  </div>
+                )}
+                {current?.id === 'format_consistency' && (
+                  <div className="kv-list">
+                    <span className="kv-key">Declarado</span>
+                    <span className="kv-val mono">{v.checks.format_consistency.declared}</span>
+                    <span className="kv-key">Detetado</span>
+                    <span className="kv-val mono">{v.checks.format_consistency.detected}</span>
+                  </div>
+                )}
+                {current?.id === 'legal_identity' && (
+                  result.legal_identity ? (
                     <div className="kv-list">
                       <span className="kv-key">Razão Social Legal</span>
-                      <span className="kv-val" style={{ fontSize: 15 }}>
-                        {result.legal_identity.org_name}
-                      </span>
+                      <span className="kv-val" style={{ fontSize: 15 }}>{result.legal_identity.org_name}</span>
                       <span className="kv-key">NIF (Contribuinte)</span>
-                      <span className="kv-val mono" style={{ fontSize: 14.5 }}>
-                        {result.legal_identity.tax_id}
-                      </span>
+                      <span className="kv-val mono" style={{ fontSize: 14.5 }}>{result.legal_identity.tax_id}</span>
                       <span className="kv-key">Identificador Org</span>
                       <span className="kv-val mono">{result.legal_identity.org_id}</span>
                       {v.envelope?.mandate && (
                         <>
                           <span className="kv-key">Signatário / Cargo</span>
-                          <span className="kv-val">
-                            {v.envelope.mandate.author_id} — {v.envelope.mandate.role} (
-                            {v.envelope.mandate.scope})
-                          </span>
+                          <span className="kv-val">{v.envelope.mandate.author_id} — {v.envelope.mandate.role} ({v.envelope.mandate.scope})</span>
                         </>
                       )}
                     </div>
                   ) : (
-                    <span className="field-hint">
-                      Identidade legal não resolvida no <code>.acap-tb</code> local.
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* Declared Operational Profile (Secondary — explicitly labeled) */}
-              <div className="card">
-                <div className="card-header">
-                  <div>
-                    <h3 className="card-header-title">
-                      <Building2 size={15} />
-                      Dados Operacionais Declarados pela Emissora
-                    </h3>
-                    <div className="card-header-sub">
-                      Metadados de <code>context_claims.company_profile</code> (auto-declarados
-                      pelo administrador da empresa cliente).
-                    </div>
-                  </div>
-                  <span className="badge badge-neutral">Declarado</span>
-                </div>
-                <div className="card-body">
-                  {result.declared_company_profile ? (
+                    <span className="field-hint">Identidade legal não resolvida no <code>.acap-tb</code> local.</span>
+                  )
+                )}
+                {current?.id === 'declared_profile' && (
+                  result.declared_company_profile ? (
                     <div className="kv-list">
                       <span className="kv-key">Nome Comercial</span>
-                      <span className="kv-val">
-                        {result.declared_company_profile.trade_name ?? '—'}
-                      </span>
+                      <span className="kv-val">{result.declared_company_profile.trade_name ?? '—'}</span>
                       <span className="kv-key">Filial / Agência</span>
-                      <span className="kv-val">
-                        {result.declared_company_profile.branch_name ?? '—'}
-                      </span>
+                      <span className="kv-val">{result.declared_company_profile.branch_name ?? '—'}</span>
                       <span className="kv-key">Email Institucional</span>
-                      <span className="kv-val">
-                        {result.declared_company_profile.contacts?.email ?? '—'}
-                      </span>
+                      <span className="kv-val">{result.declared_company_profile.contacts?.email ?? '—'}</span>
                       <span className="kv-key">Telefone</span>
-                      <span className="kv-val mono">
-                        {result.declared_company_profile.contacts?.phone ?? '—'}
-                      </span>
+                      <span className="kv-val mono">{result.declared_company_profile.contacts?.phone ?? '—'}</span>
                       <span className="kv-key">Endereço</span>
-                      <span className="kv-val">
-                        {result.declared_company_profile.contacts?.address ?? '—'}
-                      </span>
+                      <span className="kv-val">{result.declared_company_profile.contacts?.address ?? '—'}</span>
                       {result.declared_company_profile.center_logo_sha256 && (
                         <>
                           <span className="kv-key">SHA-256 Logótipo QR</span>
-                          <span className="kv-val mono">
-                            {formatShortHex(result.declared_company_profile.center_logo_sha256)}
-                          </span>
+                          <span className="kv-val mono">{formatShortHex(result.declared_company_profile.center_logo_sha256)}</span>
                         </>
                       )}
                     </div>
                   ) : (
-                    <span className="field-hint">
-                      Este documento não incluiu metadados opcionais de <code>company_profile</code>.
+                    <span className="field-hint">Este documento não incluiu metadados opcionais de <code>company_profile</code>.</span>
+                  )
+                )}
+                {current?.id === 'agt_crosscheck' && (
+                  result.agt_portal_url ? (
+                    <div className="kv-list">
+                      <span className="kv-key">Portal AGT</span>
+                      <span className="kv-val mono" style={{ wordBreak: 'break-all' }}>{result.agt_portal_url}</span>
+                    </div>
+                  ) : (
+                    <span className="field-hint">Sem QR fiscal AGT detetado: cruzamento indeterminado, não é uma falha.</span>
+                  )
+                )}
+                {current?.id === 'trust_clock' && (
+                  <div className="kv-list">
+                    <span className="kv-key">TrustBundle Ativo</span>
+                    <span className="kv-val mono">v{v.trust_data.version} · seq #{v.trust_data.sequence} ({v.trust_data.age_days} dias)</span>
+                    <span className="kv-key">TrustFloor (Anti-Rollback)</span>
+                    <span className="kv-val mono">
+                      {(result.trust_floor ?? workspace.trust_floor)
+                        ? `max_seq #${(result.trust_floor ?? workspace.trust_floor)!.max_sequence} · ${formatUtcDateTime((result.trust_floor ?? workspace.trust_floor)!.max_issued_at)}`
+                        : 'Não inicializado'}
                     </span>
-                  )}
-                </div>
+                    <span className="kv-key">Estado do Relógio</span>
+                    <span className="kv-val">
+                      <span className={`badge ${v.audit_trail.clock_status === 'OK' ? 'badge-valid' : v.audit_trail.clock_status === 'DRIFT_WITHIN_TOLERANCE' ? 'badge-warn' : 'badge-invalid'} mono`}>{v.audit_trail.clock_status}</span>
+                    </span>
+                    <span className="kv-key">Verificado Em</span>
+                    <span className="kv-val mono">{formatUtcDateTime(v.audit_trail.verified_at)}</span>
+                    <span className="kv-key">Envelope SHA-256</span>
+                    <span className="kv-val mono">{formatShortHex(v.envelope?.envelope_sha256, 16, 12)}</span>
+                    <span className="kv-key">Motor</span>
+                    <span className="kv-val mono">v{v.audit_trail.engine_version}</span>
+                  </div>
+                )}
               </div>
             </div>
+          </div>
 
-            {/* Right: Anti-Transplant VISUAL CONFIRMATION + TrustFloor Audit */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
               <div className="anti-transplant-box">
                 <div className="anti-transplant-header">
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
@@ -674,59 +624,6 @@ export const VerifyView: React.FC<VerifyViewProps> = ({ workspace }) => {
                 </div>
               </div>
 
-              {/* TrustBundle & Audit Trail */}
-              <div className="card">
-                <div className="card-header">
-                  <h3 className="card-header-title">
-                    <Clock size={15} />
-                    Trilha de Auditoria, TrustBundle &amp; TrustFloor
-                  </h3>
-                  <span className="badge badge-neutral mono">
-                    Motor v{v.audit_trail.engine_version}
-                  </span>
-                </div>
-                <div className="card-body">
-                  <div className="kv-list">
-                    <span className="kv-key">TrustBundle Ativo</span>
-                    <span className="kv-val mono">
-                      v{v.trust_data.version} · seq #{v.trust_data.sequence} (
-                      {v.trust_data.age_days} dias)
-                    </span>
-                    <span className="kv-key">TrustFloor (Anti-Rollback)</span>
-                    <span className="kv-val mono">
-                      {result.trust_floor ?? workspace.trust_floor
-                        ? `max_seq #${
-                            (result.trust_floor ?? workspace.trust_floor)!.max_sequence
-                          } · ${formatUtcDateTime(
-                            (result.trust_floor ?? workspace.trust_floor)!.max_issued_at,
-                          )}`
-                        : 'Não inicializado'}
-                    </span>
-                    <span className="kv-key">Estado do Relógio</span>
-                    <span className="kv-val">
-                      <span
-                        className={`badge ${
-                          v.audit_trail.clock_status === 'OK'
-                            ? 'badge-valid'
-                            : v.audit_trail.clock_status === 'DRIFT_WITHIN_TOLERANCE'
-                              ? 'badge-warn'
-                              : 'badge-invalid'
-                        } mono`}
-                      >
-                        {v.audit_trail.clock_status}
-                      </span>
-                    </span>
-                    <span className="kv-key">Verificado Em</span>
-                    <span className="kv-val mono">{formatUtcDateTime(v.audit_trail.verified_at)}</span>
-                    <span className="kv-key">Envelope SHA-256</span>
-                    <span className="kv-val mono">
-                      {formatShortHex(v.envelope?.envelope_sha256, 16, 12)}
-                    </span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
         </>
       )}
 
