@@ -33,6 +33,8 @@ import {
 } from '../api/types';
 import { CborBudgetBar } from '../components/CborBudgetBar';
 import { PdfQrCanvas } from '../components/PdfQrCanvas';
+import { SignConfirmDialog } from '../components/SignConfirmDialog';
+import { buildSignReview } from '../utils/signReview';
 import {
   base64ToBytes,
   bytesToBase64,
@@ -123,6 +125,7 @@ export const SignView: React.FC<SignViewProps> = ({
     canonical_fields: {},
   });
 
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [signing, setSigning] = useState(false);
   const [signError, setSignError] = useState<string | null>(null);
   const [signResult, setSignResult] = useState<SignDocumentResult | null>(null);
@@ -328,15 +331,22 @@ export const SignView: React.FC<SignViewProps> = ({
     }));
   };
 
-  const canSign =
-    Boolean(pdfBase64) &&
-    Boolean(authorKid) &&
-    Boolean(mandateId) &&
-    passphrase.length > 0 &&
-    cborBudget.within_budget &&
-    cborBudget.validation_errors.length === 0 &&
-    (!includeVisibleQr || (!collidedQr && (qrPreview ? qrPreview.passed : true))) &&
-    !signing;
+  const review = buildSignReview({
+    hasPdf: Boolean(pdfBase64),
+    authorKid,
+    mandateId,
+    passphrase,
+    cborBudget,
+    includeVisibleQr,
+    collidedQr: Boolean(collidedQr),
+    qrPreviewPassed: qrPreview ? qrPreview.passed : null,
+    templateName: selectedTemplate?.name ?? null,
+    criticalFieldCount: Object.keys(rawFields).length,
+    cborBytes: cborBudget.bytes,
+    cborMaxBytes: cborBudget.max_bytes,
+    placement,
+  });
+  const canSign = review.canSign && !signing;
 
   const handleSign = async () => {
     if (!pdfBase64) return;
@@ -417,16 +427,16 @@ export const SignView: React.FC<SignViewProps> = ({
         </div>
       )}
 
-      <div className={includeVisibleQr ? 'grid-studio' : 'grid-asymmetric'}>
-        {/* LEFT COLUMN: Document, Template, Fields & Signing Credentials */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div className="sign-layout">
+        {/* CENTRE: document canvas (dominant) */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
           {/* 1. PDF Upload */}
           <div className="card">
             <div className="card-header">
               <div>
                 <h2 className="card-header-title">
                   <FileUp size={16} />
-                  1. Documento PDF de Origem
+                  Documento PDF de Origem
                 </h2>
                 <div className="card-header-sub">
                   O ficheiro original recebe atualização incremental JUMBF sem alteração visual
@@ -502,14 +512,332 @@ export const SignView: React.FC<SignViewProps> = ({
               )}
             </div>
           </div>
+          {signResult && (
+            <div className="card card-verified">
+              <div className="card-header">
+                <h2 className="card-header-title" style={{ color: '#065f46' }}>
+                  <CheckCircle2 size={18} color="#059669" />
+                  Documento Assinado com Sucesso
+                </h2>
+                <span className="badge badge-valid mono">{signResult.short_code}</span>
+              </div>
+              <div className="card-body">
+                <div className="kv-list">
+                  <span className="kv-key">Envelope SHA-256</span>
+                  <span className="kv-val mono">{formatShortHex(signResult.envelope_sha256, 16, 12)}</span>
+                  <span className="kv-key">Carimbo Temporal</span>
+                  <span className="kv-val mono">{formatUtcDateTime(signResult.signed_at)}</span>
+                  <span className="kv-key">CBOR critical_fields</span>
+                  <span className="kv-val mono">{signResult.critical_fields_cbor_bytes} / 256 B</span>
+                  <span className="kv-key">Artefactos Gerados</span>
+                  <span className="kv-val">
+                    {signResult.print_pdf_base64
+                      ? '.signed.pdf (Arquivo) + .print.pdf (Impressão) + .qr.png'
+                      : 'Apenas .signed.pdf (Arquivo Digital — sem QR visível)'}
+                  </span>
+                </div>
 
+                {signResult.optical_report && (
+                  <div className="banner banner-valid" style={{ fontSize: 12 }}>
+                    <span>
+                      <strong>Pré-Voo Ótico PASS:</strong> QR v{signResult.optical_report.qr_version} ·{' '}
+                      {signResult.optical_report.module_size_mm.toFixed(2)} mm/módulo (&ge; 0.28 mm) ·{' '}
+                      {signResult.optical_report.simulated_300dpi_px} px @ 300 DPI · Round-trip{' '}
+                      <code>rqrr</code> OK
+                    </span>
+                  </div>
+                )}
+
+                {signResult.agt_portal_url && (
+                  <div className="banner banner-info" style={{ fontSize: 12.5 }}>
+                    <div className="banner-content">
+                      <span>
+                        <strong>Portal Fiscal AGT vinculado:</strong> URL selado em{' '}
+                        <code>context_claims</code>.
+                      </span>
+                    </div>
+                    <a
+                      href={signResult.agt_portal_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-secondary btn-sm"
+                    >
+                      <ExternalLink size={13} />
+                      Portal AGT
+                    </a>
+                  </div>
+                )}
+
+                <div className="btn-group">
+                  <button
+                    type="button"
+                    className="btn btn-emerald"
+                    onClick={() =>
+                      downloadBase64(
+                        signResult.signed_pdf_base64,
+                        `${baseFileStem}.signed.pdf`,
+                        'application/pdf',
+                      )
+                    }
+                  >
+                    <Download size={15} />
+                    Guardar .signed.pdf
+                  </button>
+
+                  {signResult.print_pdf_base64 && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() =>
+                        downloadBase64(
+                          signResult.print_pdf_base64!,
+                          `${baseFileStem}.print.pdf`,
+                          'application/pdf',
+                        )
+                      }
+                    >
+                      <Printer size={15} />
+                      Guardar .print.pdf
+                    </button>
+                  )}
+
+                  {signResult.qr_png_base64 && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() =>
+                        downloadBase64(
+                          signResult.qr_png_base64!,
+                          `${baseFileStem}.qr.png`,
+                          'image/png',
+                        )
+                      }
+                    >
+                      <QrCode size={15} />
+                      Guardar .qr.png
+                    </button>
+                  )}
+                </div>
+
+                {!signResult.print_pdf_base64 && (
+                  <div className="field-hint">
+                    Precisa de imprimir mais tarde? Clique em{' '}
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ marginLeft: 4 }}
+                      onClick={() => {
+                        setShowZeroKeyExport(true);
+                        setExportSignedB64(signResult.signed_pdf_base64);
+                        setExportSignedName(`${baseFileStem}.signed.pdf`);
+                      }}
+                    >
+                      Exportar .print.pdf (Zero Chaves)
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+          {/* QR Layout Panel: strictly collapsed while includeVisibleQr === false */}
+          {includeVisibleQr ? (
+            <div className="card">
+              <div className="card-header">
+                <div>
+                  <h2 className="card-header-title">
+                    <QrCode size={16} />
+                    Posicionamento do Selo QR (.print.pdf)
+                  </h2>
+                  <div className="card-header-sub">
+                    Arraste o selo ACAP sobre a página ou escolha uma âncora rápida. Zonas AGT são
+                    protegidas automaticamente (+4 mm).
+                  </div>
+                </div>
+                {qrPreview && (
+                  <span className={`badge ${qrPreview.passed ? 'badge-valid' : 'badge-invalid'}`}>
+                    {qrPreview.passed
+                      ? `PASS · ${qrPreview.report?.module_size_mm.toFixed(2)} mm/mód`
+                      : `FAIL · ${qrPreview.error_code ?? 'ÓTICO'}`}
+                  </span>
+                )}
+              </div>
+              <div className="card-body">
+                <div className="btn-group">
+                  {(
+                    [
+                      ['top_center', 'Topo Central'],
+                      ['top_left', 'Topo Esq.'],
+                      ['top_right', 'Topo Dir.'],
+                      ['bottom_right', 'Rodapé Dir.'],
+                    ] as [QrAnchor, string][]
+                  ).map(([anchor, label]) => (
+                    <button
+                      key={anchor}
+                      type="button"
+                      className={`btn btn-sm ${
+                        placement.anchor === anchor ? 'btn-primary' : 'btn-secondary'
+                      }`}
+                      onClick={() => handleQuickAnchor(anchor)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="field-row">
+                  <div className="field-group">
+                    <label className="field-label">
+                      Tamanho Físico ({placement.size_mm.toFixed(1)} mm)
+                    </label>
+                    <input
+                      type="range"
+                      min={18}
+                      max={50}
+                      step={0.5}
+                      value={placement.size_mm}
+                      onChange={(e) =>
+                        setPlacement((p) => ({ ...p, size_mm: Number(e.target.value) }))
+                      }
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label">Modo de Legenda</label>
+                    <select
+                      className="select"
+                      value={style.caption_mode}
+                      onChange={(e) =>
+                        setStyle((s) => ({
+                          ...s,
+                          caption_mode: e.target.value as QrCaptionMode,
+                        }))
+                      }
+                    >
+                      <option value="compact_code">Compacto (QR + ACAP-XXXX)</option>
+                      <option value="expanded_banner">Banner Expandido</option>
+                      <option value="qr_only">Só QR (sem texto)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
+                    <input
+                      type="checkbox"
+                      checked={style.use_company_logo}
+                      onChange={(e) =>
+                        setStyle((s) => ({ ...s, use_company_logo: e.target.checked }))
+                      }
+                    />
+                    Logótipo central ({Math.round(style.logo_area_ratio * 100)}% ≤ 16%)
+                  </label>
+                  {style.use_company_logo && (
+                    <input
+                      type="range"
+                      min={0.08}
+                      max={MAX_LOGO_AREA_RATIO}
+                      step={0.01}
+                      value={style.logo_area_ratio}
+                      onChange={(e) =>
+                        setStyle((s) => ({
+                          ...s,
+                          logo_area_ratio: Math.min(MAX_LOGO_AREA_RATIO, Number(e.target.value)),
+                        }))
+                      }
+                      style={{ width: 130 }}
+                    />
+                  )}
+                </div>
+
+                {qrPreview && !qrPreview.passed && qrPreview.error_message && (
+                  <div className="banner banner-invalid" style={{ fontSize: 12.5 }}>
+                    <div className="banner-content">
+                      <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+                      <div>
+                        {qrPreview.error_message}
+                        {qrPreview.recommended_size_mm && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            style={{ marginLeft: 10 }}
+                            onClick={() =>
+                              setPlacement((p) => ({
+                                ...p,
+                                size_mm: qrPreview.recommended_size_mm!,
+                              }))
+                            }
+                          >
+                            Aplicar {qrPreview.recommended_size_mm} mm
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <PdfQrCanvas
+                  pdfBytes={pdfBytes}
+                  pageNumber={previewPage}
+                  onPageNumberChange={setPreviewPage}
+                  detectedQrs={detectedQrs}
+                  placement={placement}
+                  style={style}
+                  onPlacementChange={setPlacement}
+                  onCollisionChange={setCollidedQr}
+                  qrPreviewPngBase64={qrPreview?.qr_png_base64}
+                  companyLogoPngBase64={companyProfile?.center_logo?.png_base64}
+                  shortCode={qrPreview?.short_code ?? 'ACAP-9F86-D081'}
+                  orgName={workspace.legal_identity?.org_name}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-header-title">
+                  <ShieldCheck size={16} />
+                  Modo Arquivo Digital Limpo (Sem QR Visível)
+                </h2>
+                <span className="badge badge-neutral">v1.6 §6.2 Padrão</span>
+              </div>
+              <div className="card-body">
+                <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
+                  O interruptor <strong>Incluir código QR visível</strong> está desligado por
+                  omissão. A assinatura produzirá exclusivamente o ficheiro{' '}
+                  <code>.signed.pdf</code> com envelope JUMBF em atualização incremental e{' '}
+                  <strong>zero alterações visuais</strong> nas páginas originais.
+                </p>
+                <div className="banner banner-info" style={{ fontSize: 12.5 }}>
+                  <span>
+                    O payload de impressão <code>print_cose</code> continua embutido no JUMBF —
+                    pode gerar a cópia <code>.print.pdf</code> em qualquer altura posterior sem
+                    chave privada.
+                  </span>
+                </div>
+                {pdfBytes && (
+                  <PdfQrCanvas
+                    pdfBytes={pdfBytes}
+                    pageNumber={previewPage}
+                    onPageNumberChange={setPreviewPage}
+                    detectedQrs={detectedQrs}
+                    placement={placement}
+                    style={style}
+                    hideQrOverlay
+                    readOnly
+                  />
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+        {/* RIGHT INSPECTOR: modelo, campos críticos, credencial */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
           {/* 2. Template & Critical Fields */}
           <div className="card">
             <div className="card-header">
               <div>
                 <h2 className="card-header-title">
                   <FileSignature size={16} />
-                  2. Template &amp; Campos Críticos (Anti-Transplante)
+                  Modelo &amp; Campos Críticos (Anti-Transplante)
                 </h2>
                 <div className="card-header-sub">
                   Selados criptograficamente no envelope e projetados no QR (limite rígido &le; 256
@@ -528,7 +856,7 @@ export const SignView: React.FC<SignViewProps> = ({
                   value={selectedTemplateId}
                   onChange={(e) => handleTemplateSelect(e.target.value)}
                 >
-                  <option value="">Modo Livre / Ad-Hoc (sem template)</option>
+                  <option value="">Modo Livre / Ad-Hoc (sem modelo)</option>
                   {templates.map((tpl) => (
                     <option key={tpl.template_id} value={tpl.template_id}>
                       {tpl.name} ({tpl.include_visible_qr ? 'QR Visível' : 'Só Digital'})
@@ -722,7 +1050,7 @@ export const SignView: React.FC<SignViewProps> = ({
                     <QrCode size={15} />
                     Incluir código QR visível (gerar cópia .print.pdf)
                     {selectedTemplate?.include_visible_qr && (
-                      <span className="badge badge-accent">Predefinido no template</span>
+                      <span className="badge badge-accent">Predefinido no modelo</span>
                     )}
                   </div>
                   <div className="field-hint" style={{ marginTop: 3 }}>
@@ -754,20 +1082,19 @@ export const SignView: React.FC<SignViewProps> = ({
               </div>
             </div>
           </div>
-
           {/* 3. Author Key & Mandate */}
           <div className="card">
             <div className="card-header">
               <h2 className="card-header-title">
                 <KeyRound size={16} />
-                3. Credenciais de Assinatura (Cofre Local &amp; Mandato)
+                Credenciais de Assinatura (Cofre Local &amp; Mandato)
               </h2>
             </div>
             <div className="card-body">
               <div className="field-row">
                 <div className="field-group">
                   <label className="field-label" htmlFor="sign-author-kid">
-                    Chave Privada de Autor (Cofre Argon2id)
+                    Chave Privada do Signatário (Cofre Argon2id)
                   </label>
                   <select
                     id="sign-author-kid"
@@ -839,35 +1166,36 @@ export const SignView: React.FC<SignViewProps> = ({
                 </div>
               )}
 
-              <div className="btn-group" style={{ justifyContent: 'space-between' }}>
+              <button
+                type="button"
+                className="btn btn-emerald btn-lg"
+                style={{ width: '100%' }}
+                disabled={!canSign}
+                onClick={() => setConfirmOpen(true)}
+              >
+                <ShieldCheck size={17} />
+                {signing
+                  ? 'A assinar criptograficamente…'
+                  : includeVisibleQr
+                    ? 'Assinar (.signed.pdf + .print.pdf)'
+                    : 'Assinar Documento (.signed.pdf)'}
+              </button>
+
+              <div className="field-hint">
+                Pós-assinatura, sem chave privada:{' '}
                 <button
                   type="button"
-                  className="btn btn-secondary"
+                  className="btn btn-secondary btn-sm"
                   onClick={() => setShowZeroKeyExport((v) => !v)}
                 >
-                  <Printer size={15} />
+                  <Printer size={14} />
                   {showZeroKeyExport
                     ? 'Ocultar Exportação Zero-Chave'
                     : 'Exportar .print.pdf de .signed.pdf (Zero Chaves)'}
                 </button>
-
-                <button
-                  type="button"
-                  className="btn btn-emerald btn-lg"
-                  disabled={!canSign}
-                  onClick={handleSign}
-                >
-                  <ShieldCheck size={17} />
-                  {signing
-                    ? 'A assinar criptograficamente…'
-                    : includeVisibleQr
-                      ? 'Assinar (.signed.pdf + .print.pdf)'
-                      : 'Assinar Documento (.signed.pdf)'}
-                </button>
               </div>
             </div>
           </div>
-
           {/* Zero-Key Print Export Panel */}
           {showZeroKeyExport && (
             <div className="card">
@@ -969,328 +1297,19 @@ export const SignView: React.FC<SignViewProps> = ({
             </div>
           )}
         </div>
-
-        {/* RIGHT COLUMN: Sign Result & Optional Interactive QR Layout Panel */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          {signResult && (
-            <div className="card card-verified">
-              <div className="card-header">
-                <h2 className="card-header-title" style={{ color: '#065f46' }}>
-                  <CheckCircle2 size={18} color="#059669" />
-                  Documento Assinado com Sucesso
-                </h2>
-                <span className="badge badge-valid mono">{signResult.short_code}</span>
-              </div>
-              <div className="card-body">
-                <div className="kv-list">
-                  <span className="kv-key">Envelope SHA-256</span>
-                  <span className="kv-val mono">{formatShortHex(signResult.envelope_sha256, 16, 12)}</span>
-                  <span className="kv-key">Carimbo Temporal</span>
-                  <span className="kv-val mono">{formatUtcDateTime(signResult.signed_at)}</span>
-                  <span className="kv-key">CBOR critical_fields</span>
-                  <span className="kv-val mono">{signResult.critical_fields_cbor_bytes} / 256 B</span>
-                  <span className="kv-key">Artefactos Gerados</span>
-                  <span className="kv-val">
-                    {signResult.print_pdf_base64
-                      ? '.signed.pdf (Arquivo) + .print.pdf (Impressão) + .qr.png'
-                      : 'Apenas .signed.pdf (Arquivo Digital — sem QR visível)'}
-                  </span>
-                </div>
-
-                {signResult.optical_report && (
-                  <div className="banner banner-valid" style={{ fontSize: 12 }}>
-                    <span>
-                      <strong>Pré-Voo Ótico PASS:</strong> QR v{signResult.optical_report.qr_version} ·{' '}
-                      {signResult.optical_report.module_size_mm.toFixed(2)} mm/módulo (&ge; 0.28 mm) ·{' '}
-                      {signResult.optical_report.simulated_300dpi_px} px @ 300 DPI · Round-trip{' '}
-                      <code>rqrr</code> OK
-                    </span>
-                  </div>
-                )}
-
-                {signResult.agt_portal_url && (
-                  <div className="banner banner-info" style={{ fontSize: 12.5 }}>
-                    <div className="banner-content">
-                      <span>
-                        <strong>Portal Fiscal AGT vinculado:</strong> URL selado em{' '}
-                        <code>context_claims</code>.
-                      </span>
-                    </div>
-                    <a
-                      href={signResult.agt_portal_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn btn-secondary btn-sm"
-                    >
-                      <ExternalLink size={13} />
-                      Portal AGT
-                    </a>
-                  </div>
-                )}
-
-                <div className="btn-group">
-                  <button
-                    type="button"
-                    className="btn btn-emerald"
-                    onClick={() =>
-                      downloadBase64(
-                        signResult.signed_pdf_base64,
-                        `${baseFileStem}.signed.pdf`,
-                        'application/pdf',
-                      )
-                    }
-                  >
-                    <Download size={15} />
-                    Guardar .signed.pdf
-                  </button>
-
-                  {signResult.print_pdf_base64 && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() =>
-                        downloadBase64(
-                          signResult.print_pdf_base64!,
-                          `${baseFileStem}.print.pdf`,
-                          'application/pdf',
-                        )
-                      }
-                    >
-                      <Printer size={15} />
-                      Guardar .print.pdf
-                    </button>
-                  )}
-
-                  {signResult.qr_png_base64 && (
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() =>
-                        downloadBase64(
-                          signResult.qr_png_base64!,
-                          `${baseFileStem}.qr.png`,
-                          'image/png',
-                        )
-                      }
-                    >
-                      <QrCode size={15} />
-                      Guardar .qr.png
-                    </button>
-                  )}
-                </div>
-
-                {!signResult.print_pdf_base64 && (
-                  <div className="field-hint">
-                    Precisa de imprimir mais tarde? Clique em{' '}
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      style={{ marginLeft: 4 }}
-                      onClick={() => {
-                        setShowZeroKeyExport(true);
-                        setExportSignedB64(signResult.signed_pdf_base64);
-                        setExportSignedName(`${baseFileStem}.signed.pdf`);
-                      }}
-                    >
-                      Exportar .print.pdf (Zero Chaves)
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* QR Layout Panel: strictly collapsed while includeVisibleQr === false */}
-          {includeVisibleQr ? (
-            <div className="card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-header-title">
-                    <QrCode size={16} />
-                    Posicionamento do Selo QR (.print.pdf)
-                  </h2>
-                  <div className="card-header-sub">
-                    Arraste o selo ACAP sobre a página ou escolha uma âncora rápida. Zonas AGT são
-                    protegidas automaticamente (+4 mm).
-                  </div>
-                </div>
-                {qrPreview && (
-                  <span className={`badge ${qrPreview.passed ? 'badge-valid' : 'badge-invalid'}`}>
-                    {qrPreview.passed
-                      ? `PASS · ${qrPreview.report?.module_size_mm.toFixed(2)} mm/mód`
-                      : `FAIL · ${qrPreview.error_code ?? 'ÓTICO'}`}
-                  </span>
-                )}
-              </div>
-              <div className="card-body">
-                <div className="btn-group">
-                  {(
-                    [
-                      ['top_center', 'Topo Central'],
-                      ['top_left', 'Topo Esq.'],
-                      ['top_right', 'Topo Dir.'],
-                      ['bottom_right', 'Rodapé Dir.'],
-                    ] as [QrAnchor, string][]
-                  ).map(([anchor, label]) => (
-                    <button
-                      key={anchor}
-                      type="button"
-                      className={`btn btn-sm ${
-                        placement.anchor === anchor ? 'btn-primary' : 'btn-secondary'
-                      }`}
-                      onClick={() => handleQuickAnchor(anchor)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="field-row">
-                  <div className="field-group">
-                    <label className="field-label">
-                      Tamanho Físico ({placement.size_mm.toFixed(1)} mm)
-                    </label>
-                    <input
-                      type="range"
-                      min={18}
-                      max={50}
-                      step={0.5}
-                      value={placement.size_mm}
-                      onChange={(e) =>
-                        setPlacement((p) => ({ ...p, size_mm: Number(e.target.value) }))
-                      }
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label">Modo de Legenda</label>
-                    <select
-                      className="select"
-                      value={style.caption_mode}
-                      onChange={(e) =>
-                        setStyle((s) => ({
-                          ...s,
-                          caption_mode: e.target.value as QrCaptionMode,
-                        }))
-                      }
-                    >
-                      <option value="compact_code">Compacto (QR + ACAP-XXXX)</option>
-                      <option value="expanded_banner">Banner Expandido</option>
-                      <option value="qr_only">Só QR (sem texto)</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
-                    <input
-                      type="checkbox"
-                      checked={style.use_company_logo}
-                      onChange={(e) =>
-                        setStyle((s) => ({ ...s, use_company_logo: e.target.checked }))
-                      }
-                    />
-                    Logótipo central ({Math.round(style.logo_area_ratio * 100)}% ≤ 16%)
-                  </label>
-                  {style.use_company_logo && (
-                    <input
-                      type="range"
-                      min={0.08}
-                      max={MAX_LOGO_AREA_RATIO}
-                      step={0.01}
-                      value={style.logo_area_ratio}
-                      onChange={(e) =>
-                        setStyle((s) => ({
-                          ...s,
-                          logo_area_ratio: Math.min(MAX_LOGO_AREA_RATIO, Number(e.target.value)),
-                        }))
-                      }
-                      style={{ width: 130 }}
-                    />
-                  )}
-                </div>
-
-                {qrPreview && !qrPreview.passed && qrPreview.error_message && (
-                  <div className="banner banner-invalid" style={{ fontSize: 12.5 }}>
-                    <div className="banner-content">
-                      <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
-                      <div>
-                        {qrPreview.error_message}
-                        {qrPreview.recommended_size_mm && (
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            style={{ marginLeft: 10 }}
-                            onClick={() =>
-                              setPlacement((p) => ({
-                                ...p,
-                                size_mm: qrPreview.recommended_size_mm!,
-                              }))
-                            }
-                          >
-                            Aplicar {qrPreview.recommended_size_mm} mm
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                <PdfQrCanvas
-                  pdfBytes={pdfBytes}
-                  pageNumber={previewPage}
-                  onPageNumberChange={setPreviewPage}
-                  detectedQrs={detectedQrs}
-                  placement={placement}
-                  style={style}
-                  onPlacementChange={setPlacement}
-                  onCollisionChange={setCollidedQr}
-                  qrPreviewPngBase64={qrPreview?.qr_png_base64}
-                  companyLogoPngBase64={companyProfile?.center_logo?.png_base64}
-                  shortCode={qrPreview?.short_code ?? 'ACAP-9F86-D081'}
-                  orgName={workspace.legal_identity?.org_name}
-                />
-              </div>
-            </div>
-          ) : (
-            <div className="card">
-              <div className="card-header">
-                <h2 className="card-header-title">
-                  <ShieldCheck size={16} />
-                  Modo Arquivo Digital Limpo (Sem QR Visível)
-                </h2>
-                <span className="badge badge-neutral">v1.6 §6.2 Padrão</span>
-              </div>
-              <div className="card-body">
-                <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
-                  O interruptor <strong>Incluir código QR visível</strong> está desligado por
-                  omissão. A assinatura produzirá exclusivamente o ficheiro{' '}
-                  <code>.signed.pdf</code> com envelope JUMBF em atualização incremental e{' '}
-                  <strong>zero alterações visuais</strong> nas páginas originais.
-                </p>
-                <div className="banner banner-info" style={{ fontSize: 12.5 }}>
-                  <span>
-                    O payload de impressão <code>print_cose</code> continua embutido no JUMBF —
-                    pode gerar a cópia <code>.print.pdf</code> em qualquer altura posterior sem
-                    chave privada.
-                  </span>
-                </div>
-                {pdfBytes && (
-                  <PdfQrCanvas
-                    pdfBytes={pdfBytes}
-                    pageNumber={previewPage}
-                    onPageNumberChange={setPreviewPage}
-                    detectedQrs={detectedQrs}
-                    placement={placement}
-                    style={style}
-                    hideQrOverlay
-                    readOnly
-                  />
-                )}
-              </div>
-            </div>
-          )}
-        </div>
       </div>
+
+      <SignConfirmDialog
+        open={confirmOpen}
+        review={review}
+        qrPreviewPngBase64={qrPreview?.qr_png_base64}
+        signing={signing}
+        onClose={() => setConfirmOpen(false)}
+        onConfirm={() => {
+          setConfirmOpen(false);
+          void handleSign();
+        }}
+      />
     </div>
   );
 };
